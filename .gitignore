@@ -1,0 +1,26 @@
+# 서명 인증서·프로필 (Samsung 계정/DUID 묶임 — 절대 커밋 금지)
+certs/
+*.p12
+*.pfx
+*.pwd
+device-profile.xml
+profiles.xml
+.sign/
+
+# 토큰·로컬 설정
+.env
+.env.*
+*.token
+tokens/
+local.config
+
+# 빌드 산출물
+app/.buildResult/
+dist/
+*.wgt
+
+# Tizen Studio / IDE
+.metadata/
+.idea/
+.vscode/
+.DS_Store

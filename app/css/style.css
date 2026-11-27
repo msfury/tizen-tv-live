@@ -1,0 +1,32 @@
+html, body {
+    margin: 0;
+    width: 1920px;
+    height: 1080px;
+    overflow: hidden;
+    background: transparent;
+}
+
+#av-player {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 1920px;
+    height: 1080px;
+}
+
+.osd {
+    position: absolute;
+    left: 80px;
+    top: 60px;
+    padding: 16px 28px;
+    font: 40px sans-serif;
+    color: #fff;
+    background: rgba(0, 0, 0, 0.6);
+    border-radius: 8px;
+    opacity: 0;
+    transition: opacity 0.4s;
+}
+
+.osd.visible {
+    opacity: 1;
+}
