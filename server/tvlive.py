@@ -8,9 +8,9 @@
   SSE(/api/subs)                  자막을 TV로 보낸다 (스트림 시각 포함)
 
 주식 시스템 보호:
-  - 평일 차단 시간(기본 07:55~17:15)에는 시작을 거부하고, 실행 중이면 바로 멈춘다.
+  - (선택, 기본 꺼짐) TVLIVE_WEEKDAY_BLOCK=1이면 평일 BLOCK_START~BLOCK_END에 시작을 거부하고 실행 중이면 멈춘다.
   - 메모리 여유(kern.memorystatus_level)가 낮으면 시작을 거부하고, 더 낮아지면 멈춘다.
-  - 하위 프로세스는 taskpolicy(background/utility) + nice로 낮은 우선순위로 돌린다.
+  - 하위 프로세스는 nice 10 + taskpolicy로 돌린다 (ffmpeg background, Whisper utility).
   - TV 요청이 끊기면(IDLE_STOP_S) 전부 멈춘다.
   - LAN 주소에만 바인드하고, LAN 밖 클라이언트는 거부한다.
 
@@ -55,12 +55,15 @@ def env(name: str, default):
 PORT = env("PORT", 8765)
 WHISPER_PORT = env("WHISPER_PORT", 8766)
 LAN = ipaddress.ip_network(env("LAN", "192.168.0.0/24"))
-BLOCK_START = env("BLOCK_START", "07:55")     # 평일 이 시각부터
-BLOCK_END = env("BLOCK_END", "17:15")         # 이 시각까지 금지 (장 + 저녁 체인)
+WEEKDAY_BLOCK = env("WEEKDAY_BLOCK", 0)       # 1 = 평일 BLOCK_START~BLOCK_END에 시작 거부·정지 (기본 꺼짐)
+BLOCK_START = env("BLOCK_START", "07:55")
+BLOCK_END = env("BLOCK_END", "17:15")
 MEM_START_MIN = env("MEM_START_MIN", 30)      # 시작하려면 메모리 여유 % 이상
 MEM_STOP_MIN = env("MEM_STOP_MIN", 18)        # 실행 중 이 아래로 떨어지면 멈춤
 IDLE_STOP_S = env("IDLE_STOP_S", 90)
-QOS = env("QOS", "background")                # background | utility
+QOS = env("QOS", "background")                # ffmpeg/ffprobe: background | utility
+# Whisper는 utility: background(-b)는 GPU까지 묶여 10초 음성에 97초 (utility 2.4초, 실측)
+WHISPER_QOS = env("WHISPER_QOS", "utility")
 WHISPER_THREADS = env("WHISPER_THREADS", 4)
 ASR = env("ASR", 1)                           # 0 = 중계만 (Whisper/번역 안 함, 시험용)
 HLS_TIME = 4
@@ -81,11 +84,14 @@ CHANNELS = {
                     "url": "https://content.uplynk.com/channel/4bb4901b934c4e029fd4c1abfc766c37.m3u8"},
 }
 
-# Whisper가 무음·음악에서 자주 지어내는 문장
+# Whisper가 무음·음악·방송 시작에서 자주 지어내는 문장 (끝 문장부호는 무시하고 비교)
 HALLUCINATIONS = re.compile(
-    r"^(thank you( for watching)?|thanks for watching|please subscribe|you|bye\.?|"
-    r"ご視聴ありがとうございました|ご視聴ありがとうございました。|お疲れ様でした|"
-    r"\[.*\]|\(.*\)|♪+|…+|\.+)$", re.I)
+    r"^(thank you( (so much|for watching))?|thanks for watching|please subscribe|you|bye|"
+    r"ご視聴ありがとうございました|お疲れ様でした|\[.*\]|\(.*\)|♪+|…+|)$", re.I)
+
+
+def is_hallucination(text: str) -> bool:
+    return bool(HALLUCINATIONS.match(text.strip().rstrip(".!?。！？ ")))
 
 
 def log(*args):
@@ -97,7 +103,7 @@ def log(*args):
 def blocked_now(now: time.struct_time | None = None) -> bool:
     now = now or time.localtime()
     hm = time.strftime("%H:%M", now)
-    return now.tm_wday < 5 and BLOCK_START <= hm < BLOCK_END
+    return bool(WEEKDAY_BLOCK) and now.tm_wday < 5 and BLOCK_START <= hm < BLOCK_END
 
 
 def memory_free_percent() -> int:
@@ -113,8 +119,8 @@ def start_refusal() -> str | None:
     return None
 
 
-def low_priority(cmd: list[str]) -> list[str]:
-    policy = ["taskpolicy", "-b"] if QOS == "background" else ["taskpolicy", "-c", "utility"]
+def low_priority(cmd: list[str], qos: str = QOS) -> list[str]:
+    policy = ["taskpolicy", "-b"] if qos == "background" else ["taskpolicy", "-c", "utility"]
     return policy + ["nice", "-n", "10"] + cmd
 
 
@@ -142,7 +148,7 @@ class Whisper:
                 "whisper-server", "-m", str(MODELS / "ggml-large-v3-turbo-q5_0.bin"),
                 "--host", "127.0.0.1", "--port", str(WHISPER_PORT), "-t", str(WHISPER_THREADS),
                 "--vad", "-vm", str(MODELS / "ggml-silero-v5.1.2.bin"), "-nt", "-nf",
-            ]), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            ], WHISPER_QOS), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             for _ in range(60):
                 try:
                     urllib.request.urlopen(f"http://127.0.0.1:{WHISPER_PORT}/", timeout=1)
@@ -363,7 +369,7 @@ class Pipeline:
                 log("whisper failed:", e)
                 continue
             t1 = time.time()
-            if not text or HALLUCINATIONS.match(text):
+            if not text or is_hallucination(text):
                 continue
             try:
                 ko = self.translator.translate([text], source=lang)[0]
@@ -575,7 +581,8 @@ def main():
     server.daemon_threads = True
     # SIGTERM(launchd 정지 등)에도 finally가 돌아 ffmpeg/whisper가 남지 않게 한다
     signal.signal(signal.SIGTERM, _exit_on_signal)
-    log(f"tv-live relay on http://{host}:{PORT}  block {BLOCK_START}-{BLOCK_END} weekdays, qos={QOS}, asr={ASR}")
+    block = f"weekdays {BLOCK_START}-{BLOCK_END}" if WEEKDAY_BLOCK else "off"
+    log(f"tv-live relay on http://{host}:{PORT}  block={block}, qos={QOS}/whisper={WHISPER_QOS}, asr={ASR}")
     try:
         server.serve_forever()
     finally:
