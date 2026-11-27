@@ -88,3 +88,21 @@ html, body {
 #channel-list li.selected .no {
     color: #fff;
 }
+
+/* 한국어 자막: 화면 아래 가운데 */
+#subtitle {
+    position: absolute;
+    left: 160px;
+    right: 160px;
+    bottom: 80px;
+    text-align: center;
+    font: bold 46px/1.35 sans-serif;
+    color: #fff;
+    text-shadow: 0 0 6px #000, 0 2px 4px #000;
+    opacity: 0;
+    transition: opacity 0.2s;
+}
+
+#subtitle.visible {
+    opacity: 1;
+}

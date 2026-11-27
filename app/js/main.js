@@ -12,6 +12,8 @@
     var RETRY_BASE_MS = 2000;
     var STALL_TIMEOUT_MS = 20000;
     var FETCH_TIMEOUT_MS = 10000;
+    var RELAY_PING_MS = 2000;     // Mac이 이 안에 응답 없으면 꺼진 것으로 보고 직접 재생
+    var RELAY_START_MS = 45000;   // Mac 중계 준비(공식 스트림 확인 + 구간 쌓기)
     var LONG_PRESS_MS = 600;     // 채널 키를 이만큼 누르고 있으면 목록
     var REPEAT_GAP_MS = 700;     // 이 간격 안의 같은 키 keydown은 자동 반복으로 본다
     var LIST_IDLE_MS = 8000;     // 목록에서 입력이 없으면 닫는다
@@ -38,40 +40,94 @@
         }
     }
 
-    // GET url → parse(responseText) 결과가 비어 있으면 실패로 본다.
-    function fetchUrl(url, parse, cb) {
+    // GET → cb(status, text). status 0 = 연결 안 됨/시간 초과
+    function request(url, timeoutMs, cb) {
         var xhr = new XMLHttpRequest();
         xhr.open('GET', url);
-        xhr.timeout = FETCH_TIMEOUT_MS;
-        xhr.onload = function () {
-            var stream = null;
-            try { stream = parse(xhr.responseText); } catch (e) { /* stream stays null */ }
-            return stream
-                ? cb(null, stream)
-                : cb(new Error('no stream (HTTP ' + xhr.status + ')'));
-        };
-        xhr.onerror = xhr.ontimeout = function () { cb(new Error('api unreachable')); };
+        xhr.timeout = timeoutMs;
+        xhr.onload = function () { cb(xhr.status, xhr.responseText); };
+        xhr.onerror = xhr.ontimeout = function () { cb(0, ''); };
         xhr.send();
     }
 
-    // channel.type → (arg, cb(err, m3u8Url)). 토큰형은 호출할 때마다 새 URL을 받는다.
+    // parse(responseText)가 비어 있으면 실패로 본다.
+    function fetchUrl(url, parse, cb) {
+        request(url, FETCH_TIMEOUT_MS, function (status, text) {
+            var stream = null;
+            try { stream = parse(text); } catch (e) { /* stream stays null */ }
+            return stream
+                ? cb(null, { url: stream })
+                : cb(new Error(status ? 'no stream (HTTP ' + status + ')' : 'api unreachable'));
+        });
+    }
+
+    // channel.type → cb(err, {url, subs?, note?}). 토큰형은 호출할 때마다 새 URL을 받는다.
     var RESOLVERS = {
-        kbs: function (code, cb) {
-            fetchUrl(KBS_LIVE_API + code, function (text) {
+        kbs: function (ch, cb) {
+            fetchUrl(KBS_LIVE_API + ch.arg, function (text) {
                 return JSON.parse(text).channel_item
                     .filter(function (it) { return it.media_type === 'tv'; })[0].service_url;
             }, cb);
         },
-        mbn: function (url, cb) {
-            fetchUrl(MBN_AUTH_API + encodeURIComponent(url), function (text) {
+        mbn: function (ch, cb) {
+            fetchUrl(MBN_AUTH_API + encodeURIComponent(ch.arg), function (text) {
                 return /^https:\/\//.test(text.trim()) && text.trim();
             }, cb);
         },
-        url: function (url, cb) { cb(null, url); }
+        url: function (ch, cb) { cb(null, { url: ch.arg }); },
+        // 외국 채널: Mac 중계가 되면 중계 + 한국어 자막, 안 되면 공식 주소로 직접(자막 없음)
+        relay: function (ch, cb) {
+            function direct(why) {
+                return ch.direct
+                    ? cb(null, { url: ch.direct, note: '자막 없음 · ' + why })
+                    : cb(new Error('Mac 중계 필요 · ' + why));
+            }
+            request(RELAY + '/api/status', RELAY_PING_MS, function (status) {
+                if (status !== 200) { return direct('Mac 꺼짐'); }
+                request(RELAY + '/api/start?ch=' + ch.arg, RELAY_START_MS, function (code, text) {
+                    var res = {};
+                    try { res = JSON.parse(text); } catch (e) { /* 빈 응답 */ }
+                    if (code === 200 && res.playlist) {
+                        return cb(null, { url: RELAY + res.playlist, subs: RELAY + res.subs });
+                    }
+                    direct(code === 503 ? 'Mac 쉬는 시간' : 'Mac 중계 실패');
+                });
+            });
+        }
     };
 
-    function resolveStream(channel, cb) {
-        RESOLVERS[channel.type](channel.arg, cb);
+    // ── 한국어 자막 (Mac 중계 SSE) ─────────────────────────────────────
+    // 서버가 보내는 sync.t0(TV가 처음 받은 구간의 시작 시각) + AVPlay 재생 시각 = 스트림 시각
+
+    var subEl = document.getElementById('subtitle');
+    var subs = { source: null, t0: null, cues: [], timer: null };
+
+    function stopSubs() {
+        if (subs.source) { subs.source.close(); }
+        clearInterval(subs.timer);
+        subs = { source: null, t0: null, cues: [], timer: null };
+        subEl.className = '';
+    }
+
+    function renderSubs() {
+        var t = null;
+        try { t = subs.t0 === null ? null : subs.t0 + avplay.getCurrentTime() / 1000; } catch (e) { /* 재생 전 */ }
+        var cue = t === null ? null : subs.cues.filter(function (c) { return c.start <= t && t < c.end; }).pop();
+        var text = cue ? (cue.ko || cue.src) : '';
+        if (subEl.textContent !== text) { subEl.textContent = text; }
+        subEl.className = text ? 'visible' : '';
+    }
+
+    function startSubs(url) {
+        stopSubs();
+        var own = subs;
+        own.source = new EventSource(url);
+        own.source.onmessage = function (e) {
+            var ev = JSON.parse(e.data);
+            if (ev.type === 'sync') { own.t0 = ev.t0; }
+            if (ev.type === 'cue') { own.cues = own.cues.concat([ev]).slice(-30); }
+        };
+        own.timer = setInterval(renderSubs, 250);
     }
 
     function clearTimers() {
@@ -81,6 +137,7 @@
 
     function stop() {
         clearTimers();
+        stopSubs();
         try { avplay.stop(); } catch (e) { /* not playing */ }
         try { avplay.close(); } catch (e) { /* not opened */ }
     }
@@ -110,10 +167,12 @@
         stop();
         osd(label + ' 불러오는 중…', true);
 
-        resolveStream(channel, guard(function (err, url) {
+        RESOLVERS[channel.type](channel, guard(function (err, stream) {
             if (err) { return fail(err.message); }
+            var playingLabel = label + (stream.subs ? '  · 한국어 자막' : stream.note ? '  · ' + stream.note : '');
             try {
-                avplay.open(url);
+                avplay.open(stream.url);
+                if (stream.subs) { startSubs(stream.subs); }
                 avplay.setDisplayRect(0, 0, 1920, 1080);
                 avplay.setListener({
                     onbufferingstart: guard(function () {
@@ -124,7 +183,7 @@
                     onbufferingcomplete: guard(function () {
                         clearTimeout(state.stallTimer);
                         state.retries = 0;
-                        osd(label);
+                        osd(playingLabel);
                     }),
                     onstreamcompleted: guard(function () { fail('stream ended'); }),
                     onerror: guard(function (e) { fail(String(e)); })
