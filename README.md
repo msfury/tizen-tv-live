@@ -3,7 +3,7 @@
 삼성 Tizen TV에서 **공식 사이트가 무료로 공개하는 실시간 방송**을 재생하는 개인용 웹 앱(.wgt).
 [yeppyshiba 블로그의 Tizen 3 KBS Live 글](https://blog.yeppyshiba.com/article/samsung-tizen3-kbs-live-bc250/) 방식을 따른다.
 루팅 없이 개발자 모드와 서명된 앱만 쓴다.
-- 국내 13개 채널: TV가 방송사 CDN에서 직접 받는다.
+- 국내 11개 채널: TV가 방송사 CDN에서 직접 받는다.
 - 외국 5개 채널: Mac이 켜져 있으면 Mac 중계와 한국어 자막, 꺼져 있으면 공식 주소로 직접 재생한다.
 
 > 개인 시청용이다. 앱 배포, 스토어 등록, 스트림 재전송은 하지 않는다. Mac 중계는 집 LAN 안에서만 동작한다.
@@ -12,13 +12,15 @@
 
 | 항목 | 상태 |
 |---|---|
-| 국내 13개 채널 | ✅ TV에서 전 채널 `PLAYING` 확인 |
+| 국내 11개 채널 | ✅ TV에서 전 채널 `PLAYING` 확인 (TV조선·아리랑 TV는 요청으로 제외) |
 | 외국 5개 채널, Mac 꺼짐 (직접 재생) | ✅ NHK WORLD·CBS·Bloomberg·Scripps `PLAYING`. NHK PREMIUM은 Mac 필요 |
 | 외국 채널, Mac 중계 (자막 없이) | ✅ 5개 채널 중계 시작 확인 (최고 화질). TV에서는 NHK WORLD 중계 `PLAYING` 확인 |
 | 리모컨 (확인 = 목록, ▲▼·CH = 이동) | ✅ 실제 리모컨으로 확인 |
 | Google 번역 (공식 API, 서비스 계정) | ✅ ja/en → ko 호출 확인 |
 | **한국어 자막** | ✅ NHK WORLD 3분 실측: 자막 21개 모두 해당 장면보다 먼저 도착, 놓친 자막 0개. stock-alarm 영향 없음 (아래 "실측") |
-| 상시 실행 (Mac이 켜져 있으면 자막) | ⏳ launchd 등록은 승인 후 |
+| 상시 실행 (Mac이 켜져 있으면 자막) | ✅ LaunchAgent `dev.msfury.tvlive-relay` (로그인 시 시작, 죽으면 재시작) |
+| 미국 채널 자막 | ✅ CBS를 TV에서 실측: 60초에 29개, 모두 장면보다 먼저 도착 (최소 9.9초) |
+| 채널 목록 스크롤 | ✅ 16개 채널, 선택 줄이 항상 보임 |
 
 ## 대상 TV
 
@@ -129,15 +131,13 @@ keys/  models/  server/state/      ← git 제외 (자격 증명, 모델, 런타
 | 5·6·7 | KBS LIFE / STORY / KIDS | KBS API `N93`/`N94`/`N96` | 공식 온에어 목록에 있음, SD |
 | 8 | KBS 독도 | KBS API `cctv01` | 480p |
 | 9 | MBN | 공식 인증 API `mbnStreamAuth_new_live.mbn` | 로그인 없이 SD 서명 URL(24시간 유효). 고화질은 로그인 필요 |
-| 10 | TV조선 | `onaircdn.tvchosun.com` | 720p |
-| 11 | OBS | `vod3.obs.co.kr:444` | 540p |
-| 12 | KTV 국민방송 | `hlive.ktv.go.kr` | 1080p |
-| 13 | 아리랑 TV | Akamai `arirang_1ch` (공식 Kollus 설정) | 최대 1080p |
-| 14 | NHK WORLD-JAPAN | `livepl.nhkworld.jp/hlslive_web.json` → `masterpl…/hls/w/live/master.m3u8` | 영어, CC 포함, 720p(최고). TV 직접 재생 가능 |
-| 15 | NHK WORLD PREMIUM | `livepl-premium.nhkworld.jp/hlslive_premium_web.json` | 일본어 + 영어 부음성, 720p. fMP4라 **TV 직접 재생 불가 → Mac 필요**. 저작권 때문에 대체 화면이 나가는 시간이 있음 |
-| 16 | CBS News 24/7 | 공식 페이지 `og:video` (`airspace-cdn.cbsivideo.com`) | 1080p, CC |
-| 17 | Bloomberg TV | 공식 플레이어의 Google DAI 이벤트 | 1080p, CC, 광고 삽입 |
-| 18 | Scripps News | 공식 Uplynk 채널 | 720p (광고 구간 1080p), AES-128, CC |
+| 10 | OBS | `vod3.obs.co.kr:444` | 540p |
+| 11 | KTV 국민방송 | `hlive.ktv.go.kr` | 1080p |
+| 12 | NHK WORLD-JAPAN | `livepl.nhkworld.jp/hlslive_web.json` → `masterpl…/hls/w/live/master.m3u8` | 영어, CC 포함, 720p(최고). TV 직접 재생 가능 |
+| 13 | NHK WORLD PREMIUM | `livepl-premium.nhkworld.jp/hlslive_premium_web.json` | 일본어 + 영어 부음성, 720p. fMP4라 **TV 직접 재생 불가 → Mac 필요**. 저작권 때문에 대체 화면이 나가는 시간이 있음 |
+| 14 | CBS News 24/7 | 공식 페이지 `og:video` (`airspace-cdn.cbsivideo.com`) | 1080p, CC |
+| 15 | Bloomberg TV | 공식 플레이어의 Google DAI 이벤트 | 1080p, CC, 광고 삽입 |
+| 16 | Scripps News | 공식 Uplynk 채널 | 720p (광고 구간 1080p), AES-128, CC |
 
 **제외 / 미확인:**
 
@@ -154,11 +154,25 @@ keys/  models/  server/state/      ← git 제외 (자격 증명, 모델, 런타
 | TBS | 공식 TV 상시 생방송 페이지가 없음 |
 | NHK+ / TVer / ABEMA | 일본 국내 전용 (ABEMA는 접속 국가를 `KR`로 판별) |
 | NBC News NOW | DASH + Widevine DRM |
+| TV조선, 아리랑 TV | 사용자 요청으로 목록에서 제외 (공식 무료 스트림 자체는 사용 가능했음) |
 | Fox Weather | △ 594p, CC 없음. 에셋 ID가 매주 바뀌어 주기적으로 다시 받아야 해서 보류 |
 | ABC News Live, NASA+, C-SPAN, LiveNOW, Newsmax, 그 밖의 지역 MBC·민방 | 미확인 (자동재생이 시작되지 않아 스트림을 관찰하지 못함, 또는 상시 온에어 페이지를 찾지 못함) |
 | 연합뉴스TV, Weathernews | YouTube로 볼 수 있음 (공식 라이브가 YouTube 임베드). 앱에는 넣지 않음 |
 
 ## Mac 중계·자막 서비스 (`server/tvlive.py`)
+
+**자막 원본은 음성인식(Whisper)만 쓴다.**
+- 방송 자막(NHK WebVTT, 미국 채널 CEA-608 CC)을 번역하는 방식도 구현해 시험했다(`server/captions.py`).
+- 하지만 생방송 속기 자막은 말보다 몇 초 늦어서 싱크가 밀렸다(사용자 확인). 그래서 기본은 끔이다(`TVLIVE_USE_CAPTIONS=1`로 켤 수 있다).
+- Whisper는 문장별 시각을 주므로 자막을 문장 단위로 낸다. 음성 묶음 경계에서 잘린 문장은 다음 묶음과 이어 붙인 뒤 번역한다.
+- 번역은 여러 문장을 한 번의 요청으로 보낸다.
+- TV에는 직전 문장과 현재 문장이 두 줄로 나오고, 문장마다 최소 표시 시간(2.5초 + 글자 수 비례, 최대 8초)을 둔다.
+
+**실행 수명:**
+- 서비스 본체(HTTP, 메모리 약 23MB)는 launchd로 항상 떠 있다.
+- TV가 외국 채널을 고를 때만 ffmpeg와 Whisper를 띄운다.
+- 국내 채널로 바꾸면 TV가 `/api/stop`을 보내 ffmpeg를 바로 끈다. 알림이 없어도 90초 무요청이면 끈다.
+- Whisper(메모리 약 0.8GB)는 마지막 사용 3분 뒤 내린다(외국 채널끼리 바꿀 때 재로딩 약 15초를 피하려고).
 
 ```
 공식 HLS ─ffmpeg(-c copy, 최고 화질)─┬─ TS HLS (최근 2개 구간 늦게 공개) ──→ TV AVPlay
@@ -202,7 +216,7 @@ curl http://192.168.0.49:8765/api/status     # 상태, 번역 사용량, 지연 
 
 **남은 일:**
 1. 일본어 음성(NHK PREMIUM) 자막은 아직 실측하지 않았다.
-2. 상시 실행: launchd 에이전트로 등록한다(승인 후). 그래야 "Mac이 켜져 있으면 자막"이 된다. 지금은 `python3 server/tvlive.py`를 직접 켜야 한다.
+2. ~~상시 실행~~ → 완료: `scripts/relay-agent.sh install|uninstall|restart|status`, 로그 `~/Library/Logs/tvlive-relay.log`.
 3. (선택) TV가 실시간보다 약 20초 늦게 재생된다. 자막이 12초 이상 앞서 도착하므로, 중계 준비 기준을 줄여 채널 전환을 빠르게 할 여지가 있다.
 
 ## Google Cloud Translation
@@ -224,12 +238,13 @@ curl http://192.168.0.49:8765/api/status     # 상태, 번역 사용량, 지연 
 
 ## 알려진 한계
 
-- **한국어 자막:** 영어(NHK WORLD)만 실측했다. 일본어(NHK PREMIUM)와 미국 채널은 아직 실측하지 않았다. Mac에서 서비스를 켜야 나온다 (상시 실행은 아직 등록하지 않음).
+- **한국어 자막:** 영어(NHK WORLD, CBS)는 TV에서 실측했다. 일본어(NHK PREMIUM)는 측정 시점에 저작권 대체 화면(음성 없음)이라 아직 못 쟀다.
 - **토큰 만료 재연결은 실측하지 않았다:** 장시간 시청 중 KBS/MBN 토큰이 만료될 때 어떤 이벤트가 오는지 아직 모른다. 재시도 로직은 있다.
 - **TV 재부팅, Wi-Fi 끊김 후 복구는 확인하지 않았다.**
 - **fMP4 채널:** 국회방송과 NHK PREMIUM은 TV가 직접 재생하지 못한다. NHK PREMIUM은 Mac 중계(TS 변환)로만 볼 수 있다.
 - **CH 버튼:** 안으로 누르거나 길게 누르면 시스템이 가로챈다.
-- **외국 채널 자막은 Mac 서비스가 켜져 있을 때만** 나온다. 그 외에는 자막 없이 직접 재생한다.
+- **외국 채널 자막은 Mac이 켜져 있을 때만** 나온다(서비스는 로그인 시 자동 시작). Mac이 꺼져 있으면 자막 없이 직접 재생한다.
+- **서비스를 재시작하면** 그 순간 보던 외국 채널의 첫 음성 묶음 하나가 빠질 수 있다.
 - **Mac 주소가 바뀌면** `app/js/channels.js`의 `RELAY`를 고치고 다시 배포해야 한다.
 
 ## 참고
