@@ -24,3 +24,9 @@ dist/
 .idea/
 .vscode/
 .DS_Store
+
+# 클라우드 자격 증명 (서비스 계정 JSON 등)
+keys/
+
+# 서비스 런타임 상태 (번역 사용량 등)
+server/state/
