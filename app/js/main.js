@@ -35,22 +35,40 @@
         }
     }
 
-    function fetchStreamUrl(code, cb) {
+    // GET url → parse(responseText) 결과가 비어 있으면 실패로 본다.
+    function fetchUrl(url, parse, cb) {
         var xhr = new XMLHttpRequest();
-        xhr.open('GET', KBS_LIVE_API + code);
+        xhr.open('GET', url);
         xhr.timeout = FETCH_TIMEOUT_MS;
         xhr.onload = function () {
-            var item = null;
-            try {
-                item = JSON.parse(xhr.responseText).channel_item
-                    .filter(function (it) { return it.media_type === 'tv'; })[0];
-            } catch (e) { /* item stays null */ }
-            return item && item.service_url
-                ? cb(null, item.service_url)
-                : cb(new Error('no tv stream (HTTP ' + xhr.status + ')'));
+            var stream = null;
+            try { stream = parse(xhr.responseText); } catch (e) { /* stream stays null */ }
+            return stream
+                ? cb(null, stream)
+                : cb(new Error('no stream (HTTP ' + xhr.status + ')'));
         };
         xhr.onerror = xhr.ontimeout = function () { cb(new Error('api unreachable')); };
         xhr.send();
+    }
+
+    // channel.type → (arg, cb(err, m3u8Url)). 토큰형은 호출할 때마다 새 URL을 받는다.
+    var RESOLVERS = {
+        kbs: function (code, cb) {
+            fetchUrl(KBS_LIVE_API + code, function (text) {
+                return JSON.parse(text).channel_item
+                    .filter(function (it) { return it.media_type === 'tv'; })[0].service_url;
+            }, cb);
+        },
+        mbn: function (url, cb) {
+            fetchUrl(MBN_AUTH_API + encodeURIComponent(url), function (text) {
+                return /^https:\/\//.test(text.trim()) && text.trim();
+            }, cb);
+        },
+        url: function (url, cb) { cb(null, url); }
+    };
+
+    function resolveStream(channel, cb) {
+        RESOLVERS[channel.type](channel.arg, cb);
     }
 
     function clearTimers() {
@@ -67,6 +85,7 @@
     function start() {
         var session = ++state.session;
         var channel = CHANNELS[state.index];
+        var label = (state.index + 1) + '  ' + channel.name;
         var current = function () { return session === state.session; };
 
         // 이전 세션의 콜백이 새 세션을 건드리지 않도록 모든 콜백을 감싼다.
@@ -77,18 +96,18 @@
         function fail(reason) {
             stop();
             if (state.retries >= MAX_RETRIES) {
-                osd(channel.name + ' 재생 실패 (' + reason + ') — 확인 키로 재시도', true);
+                osd(label + ' 재생 실패 (' + reason + ') — 확인 키로 재시도', true);
                 return;
             }
             state.retries++;
-            osd(channel.name + ' 재연결 중… (' + state.retries + '/' + MAX_RETRIES + ')', true);
+            osd(label + ' 재연결 중… (' + state.retries + '/' + MAX_RETRIES + ')', true);
             state.retryTimer = setTimeout(guard(start), RETRY_BASE_MS * state.retries);
         }
 
         stop();
-        osd(channel.name + ' 불러오는 중…', true);
+        osd(label + ' 불러오는 중…', true);
 
-        fetchStreamUrl(channel.code, guard(function (err, url) {
+        resolveStream(channel, guard(function (err, url) {
             if (err) { return fail(err.message); }
             try {
                 avplay.open(url);
@@ -102,7 +121,7 @@
                     onbufferingcomplete: guard(function () {
                         clearTimeout(state.stallTimer);
                         state.retries = 0;
-                        osd(channel.name);
+                        osd(label);
                     }),
                     onstreamcompleted: guard(function () { fail('stream ended'); }),
                     onerror: guard(function (e) { fail(String(e)); })

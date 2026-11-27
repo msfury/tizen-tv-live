@@ -1,6 +1,6 @@
 # tizen-tv-live
 
-삼성 Tizen TV에서 KBS 1TV/2TV 실시간 방송을 재생하는 개인용 웹 앱(.wgt).
+삼성 Tizen TV에서 공식 사이트가 무료로 공개하는 국내 실시간 방송 13개 채널(KBS 1TV/2TV 등)을 재생하는 개인용 웹 앱(.wgt).
 [yeppyshiba 블로그의 Tizen 3 KBS Live 글](https://blog.yeppyshiba.com/article/samsung-tizen3-kbs-live-bc250/)의 방식을 따른다.
 루팅이나 중계 서버 없이 개발자 모드와 서명된 앱만 쓰고, 영상은 TV가 KBS CDN에서 직접 받는다.
 
@@ -35,7 +35,7 @@ TV 정보는 `curl http://192.168.0.29:8001/api/v2/`로 다시 확인할 수 있
 app/
   config.xml        tv-samsung 프로필, internet + tv.inputdevice 권한, 패키지 TvLive0001
   index.html        $WEBAPIS/webapis.js 로드, <object type="application/avplayer">
-  js/channels.js    채널 목록 (KBS API channel_code)
+  js/channels.js    채널 목록 {name, type: kbs|mbn|url, arg}
   js/main.js        API 조회 → AVPlay 재생 → 오류 시 토큰 재발급 재시도
   css/style.css     1920×1080 화면, OSD
   icon.png          512×423 임시 아이콘
@@ -48,7 +48,7 @@ scripts/deploy.sh   빌드 → 서명 → 설치 → 실행
 - 재생이 끊기면(AVPlay `onerror`, `onstreamcompleted`, 버퍼링 20초 정체, prepare 실패, API 실패) API를 다시 불러 **새 토큰 URL로 재시작**한다.
   - 2초×n 간격으로 최대 5회. 재생이 정상화되면 횟수를 초기화한다.
 - 앱이 백그라운드로 가면 플레이어와 대기 중인 재시도를 정리하고, 돌아오면 다시 재생한다.
-- 리모컨: **확인**은 재연결, **채널 ▲/▼**는 1TV/2TV 전환, **뒤로**는 종료.
+- 리모컨: **확인**은 재연결, **채널 ▲/▼**는 채널 전환 (13개, 순환), **뒤로**는 종료.
 - `start()`마다 세션 번호를 올려서, 이전 세션의 늦게 도착한 콜백(fetch, 타이머, AVPlay 이벤트)은 무시한다.
 - 구형 엔진 호환을 위해 ES5만 쓴다.
 
@@ -88,17 +88,40 @@ curl http://127.0.0.1:9333/json                              # webSocketDebugger
 | (블로그) `install failed[118]` | 인증서 폴더의 `device-profile.xml`을 `/home/owner/share/tmp/sdk_tools/`에 push한 뒤 재시도 |
 | (블로그) `execute`가 `closed` | `sdb shell 0 was_execute TvLive0001.TvLive` ([Samsung/Tizen.Issues#120](https://github.com/Samsung/Tizen.Issues/issues/120)) |
 
-## MBC·SBS 조사 (2026-11-27): 추가하지 않음
+## 채널 조사 (2026-11-27)
 
-원칙: 공식 사이트가 로그인 없이 무료로 주는 스트림만 쓴다. DRM, 로그인, 유료, 외부 플레이어 차단은 우회하지 않는다.
+**기준:** 공식 사이트가 로그인, 유료, DRM, Referer/Origin 차단 없이 내주는 스트림만 쓴다. 서명이나 토큰은 공식 API가 Referer 없이 CORS로 내줄 때만 쓴다(KBS·MBN 방식). 페이지 HTML에서 서명을 긁어내는 방식은 쓰지 않는다.
 
-| 채널 | 공식 웹 플레이어 | 앱에서 직접 호출 | 판정 |
+**확인 방법:** Referer와 쿠키 없이 요청하고 `Origin: file://`를 붙여 CORS를 본다. 앱에 넣은 채널은 TV에서 AVPlay가 `PLAYING`이고 재생 시간이 늘어나는 것까지 확인했다.
+
+| 채널 | 출처 | 앱 | 사유 |
 |---|---|---|---|
-| KBS 1TV/2TV | 로그인 없이 재생 | API가 CORS `*`이고, 토큰 붙은 m3u8을 그대로 준다 | **사용** |
-| MBC | `onair.imbc.com`에서 로그인 없이 재생된다. 다만 `ottlive_pre_sd/preview_sd.stream`(SD 미리보기 스트림)이고, 플레이어가 HMAC/RSA 서명 라이브러리를 로드한다 | `mediaapi.imbc.com/Player/OnAirURLUtil?type=m&t=<ms>`를 공식 페이지와 같은 파라미터로 불러도 `{"Msg":"Not Allow","MediaInfo":null}`. 요청 출처(Referer/Origin)로 외부 플레이어를 막는다 | **불가** (외부 플레이어 차단) |
-| SBS | `sbs.co.kr/live/S01`이 비로그인 상태에서 "재생오류" | `apis.sbs.co.kr/play-api/1.0/onair/channel/S01` 응답의 720p 소스에 `required_login=Y`, `required_payment=Y`, `payment_text=유료`가 붙어 있다 | **불가** (로그인과 이용권 필요) |
+| KBS 1TV / 2TV | KBS live API `11`/`12` | **추가** | 토큰 붙은 m3u8 (AES-128 HLS), 실행마다 재발급 |
+| KBS NEWS 24 | KBS API `81` | **추가** | 위와 같음 (HD) |
+| KBS WORLD | KBS API `14` | **추가** | 위와 같음 (SD) |
+| KBS LIFE / STORY / KIDS | KBS API `N93`/`N94`/`N96` | **추가** | 공식 온에어 목록에 있음. SD |
+| KBS 독도 | KBS API `cctv01` | **추가** | 480p |
+| KBS Drama / Joy | KBS API `N91`/`N92` | 제외 | API는 주소를 주지만 공식 웹 온에어 목록에 없고, 해당 주소로 열면 1TV로 돌아간다. 공식 무료 제공이 아님 |
+| MBN | `mbnStreamAuth_new_live.mbn` | **추가** | 공식 인증 API가 로그인 없이 SD(600k, 480p) 서명 URL을 준다 (24시간 유효, CORS `*`). 고화질은 로그인 필요 |
+| TV조선 | `onaircdn.tvchosun.com` | **추가** | 토큰 없는 720p, CORS `*` |
+| OBS | `vod3.obs.co.kr:444` | **추가** | 토큰 없는 540p, CORS `*` |
+| KTV 국민방송 | `hlive.ktv.go.kr` | **추가** | 토큰 없는 1080p, CORS `*` |
+| 아리랑 TV | Akamai `arirang_1ch` (공식 Kollus 플레이어 설정에 있는 주소) | **추가** | 토큰 없음, 360p~1080p, CORS `*` |
+| 국회방송 | `m.webcast.go.kr/live/natv_*p` | 제외 | 스트림은 공개돼 있지만 fMP4 HLS(`EXT-X-MAP`, `.m4s`)라 이 TV(Tizen 5.5)의 AVPlay와 HTML5 video 모두 재생 실패 |
+| EBS 1/2 | `liveotu.ebs.co.kr` | 제외 | CloudFront 서명이 페이지 HTML에만 있다. 서명 없이 요청하면 403 (HTML 스크래핑 필요) |
+| 채널A | `channelaid3.ichannela.com` | 제외 | 토큰이 페이지 HTML에만 있다 (HTML 스크래핑 필요) |
+| JTBC | `api.jtbc.co.kr/v1/onair` | 제외 | `Origin: file://`로 요청하면 403 (출처 차단). 서명 URL |
+| YTN | `ytn.co.kr/_comm/vod_frame_n2_hls.php` | 제외 | Referer 없이 요청하면 빈 응답 (외부 플레이어 차단) |
+| MBC | `mediaapi.imbc.com` | 제외 | Referer 없이 요청하면 `Not Allow`. 서명 플레이어, 미리보기 SD |
+| SBS | `apis.sbs.co.kr/play-api` | 제외 | `required_login=Y`, `required_payment=Y` (유료) |
+| KNN (부산경남) | `knn.co.kr/onair` | 제외 | 로그인 후 시청 |
+| TBC (대구) | `tbc.co.kr/onair` | 제외 | 로그인 페이지로 리디렉트 |
+| TBS | `tbs.seoul.kr` | 제외 | 공식 사이트에 TV 상시 생방송 페이지가 없음 |
+| 그 밖의 지역 MBC·민방 (G1, TJB 등) | - | 미확인 | 상시 온에어 페이지를 찾지 못함 |
 
-MBC·SBS를 넣으려면 각 방송사의 공식 경로가 필요하다. 공식 TV 앱(삼성 앱스), 계정과 이용권, 또는 제휴 API다. 지상파 튜너(안테나)로 보는 것이 가장 간단하다.
+**YouTube로 볼 수 있음** (AVPlay에 넣지 않음. YouTube API/약관 문제):
+- 연합뉴스TV: 공식 `/live` 페이지가 YouTube 임베드다.
+- YTN, 각 방송사 뉴스 채널 등: 공식 YouTube 채널에서 상시 또는 수시로 라이브를 한다 (개별 미확인).
 
 ## 참고
 
