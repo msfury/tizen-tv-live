@@ -40,6 +40,7 @@ import wave
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from burnin import BURNKIT, BurnIn  # noqa: E402
 from captions import CaptionAssembler, parse_srt, parse_vtt  # noqa: E402
 from translator import BudgetExceeded, default_translator  # noqa: E402
 
@@ -73,6 +74,10 @@ QOS = env("QOS", "background")                # ffmpeg/ffprobe: background | uti
 WHISPER_QOS = env("WHISPER_QOS", "utility")
 WHISPER_THREADS = env("WHISPER_THREADS", 4)
 ASR = env("ASR", 1)                           # 0 = 중계만 (Whisper/번역 안 함, 시험용)
+# 화면 속 외국어 글자를 영상 안에서 한국어로 바꾸기 (server/burnin.py, tools/burnkit)
+BURN = env("BURN", 1)
+BURN_CHARS_PER_HOUR = env("BURN_CHARS_PER_HOUR", 40000)  # 화면 글자 번역에 쓰는 시간당 글자 상한
+BURN_MAX_BACKLOG = 3                          # 번인이 이만큼 밀리면 원본 구간을 그대로 내보내 따라잡는다
 HLS_TIME = 4
 HOLD_SEGMENTS = 2         # 가장 최근 세그먼트는 TV에 늦게 공개 → 자막 만들 시간 확보
 READY_SEGMENTS = 4        # 이만큼 쌓이면 TV에 재생 시작을 알린다 (TV는 처음 구간부터 → 약 16초 늦게 재생)
@@ -308,7 +313,10 @@ class Pipeline:
         self.ch = CHANNELS[ch_id]
         self.whisper = whisper
         self.translator = translator
-        self.dir = STATE / "relay" / ch_id
+        self.dir = STATE / "relay" / ch_id            # TV에 내보내는 구간 (번인 결과)
+        self.src_dir = self.dir / "src"               # 공식 스트림에서 받은 원본 구간
+        self.burn = bool(BURN) and BURNKIT.exists()
+        self.burned: list[tuple[str, float, float]] = []
         self.ffmpeg: subprocess.Popen | None = None
         self.running = False
         self.chunks: queue.Queue = queue.Queue()
@@ -319,12 +327,12 @@ class Pipeline:
         self.started = 0.0
         self.last_caption = 0.0       # 방송 자막 글자를 마지막으로 받은 시각 (벽시계)
         self.stats = {"chunks": 0, "dropped": 0, "cc_cues": 0, "asr_cues": 0, "skipped_asr": 0,
-                      "asr_ms": [], "mt_ms": [], "lag_s": []}
+                      "asr_ms": [], "mt_ms": [], "lag_s": [], "burn_copied": 0}
 
     # 시작/정지
     def start(self):
         shutil.rmtree(self.dir, ignore_errors=True)
-        self.dir.mkdir(parents=True)
+        self.src_dir.mkdir(parents=True)
         source, v, a, sub = probe_input(self.ch_id, self.ch["url"], self.ch["lang"])
         wanted = self.ch["captions"] if USE_CAPTIONS else None
         self.captions = wanted if (wanted != "vtt" or sub is not None) else None
@@ -336,12 +344,12 @@ class Pipeline:
             "ffmpeg", "-nostdin", "-loglevel", "warning", "-i", source,
             "-map", f"0:{v}", "-map", f"0:{a}", "-c", "copy",
             "-f", "hls", "-hls_time", str(HLS_TIME), "-hls_list_size", "0",
-            "-hls_segment_filename", str(self.dir / "s%06d.ts"), str(self.dir / "full.m3u8"),
+            "-hls_segment_filename", str(self.src_dir / "s%06d.ts"), str(self.src_dir / "full.m3u8"),
             "-map", f"0:{a}", "-ac", "1", "-ar", str(SAMPLE_RATE), "-f", "s16le", "pipe:1",
         ] + vtt_out), stdout=subprocess.PIPE, stderr=(self.dir / "ffmpeg.log").open("wb"))
         self.running = True
         self.started = time.time()
-        workers = [self._read_audio, self._janitor]
+        workers = [self._read_audio, self._janitor] + ([self._burn_worker] if self.burn else [])
         if ASR:
             workers += [self._asr_worker] + ([self._caption_worker] if self.captions else [])
         for target in workers:
@@ -366,9 +374,16 @@ class Pipeline:
 
     # HLS
     def segments(self) -> list[tuple[str, float, float]]:
-        """(파일명, 길이, 스트림 시작 시각)"""
+        """TV에 내보낼 구간 (파일명, 길이, 스트림 시작 시각). 번인 중이면 번인이 끝난 구간까지."""
+        return list(self.burned) if self.burn else self.src_segments()
+
+    def segment_path(self, name: str) -> Path:
+        return (self.dir if self.burn else self.src_dir) / name
+
+    def src_segments(self) -> list[tuple[str, float, float]]:
+        """공식 스트림에서 받아 완성된 원본 구간 (파일명, 길이, 스트림 시작 시각)."""
         try:
-            text = (self.dir / "full.m3u8").read_text()
+            text = (self.src_dir / "full.m3u8").read_text()
         except OSError:
             return []
         segs, t = [], 0.0
@@ -407,11 +422,42 @@ class Pipeline:
 
     def _janitor(self):
         while self.running:
-            names = {n for n, _, _ in self.segments()[-(WINDOW_SEGMENTS + HOLD_SEGMENTS + 6):]}
-            for f in self.dir.glob("s*.ts"):
-                if f.name not in names:
+            keep = {n for n, _, _ in self.src_segments()[-(WINDOW_SEGMENTS + HOLD_SEGMENTS + BURN_MAX_BACKLOG + 6):]}
+            for f in list(self.dir.glob("s*.ts")) + list(self.src_dir.glob("s*.ts")):
+                if f.name not in keep:
                     f.unlink(missing_ok=True)
             time.sleep(10)
+
+    # 화면 속 외국어 → 한국어 (구간 단위 번인, 순서대로)
+    def _burn_worker(self):
+        """원본 구간을 순서대로 번인 준비하고(이 스레드), 인코딩은 BurnIn이 뒤에서 순서대로 한다."""
+        (self.dir / "burn").mkdir(exist_ok=True)
+        burner = BurnIn(self.dir / "burn", self.translator, self.ch["lang"],
+                        lambda cmd: low_priority(cmd, WHISPER_QOS), BURN_CHARS_PER_HOUR)
+        done = 0
+
+        def finished(seg, result):
+            self.burned.append(seg)
+            for key in ("ms", "extract_ms", "ocr_ms", "overlay_ms", "encode_ms", "boxes"):
+                if key in result:
+                    self._record(f"burn_{key}", result[key])
+            if "error" in result:
+                log("burn failed:", result["error"])
+
+        while self.running:
+            srcs = self.src_segments()
+            if done >= len(srcs):
+                time.sleep(0.3)
+                continue
+            seg = srcs[done]
+            if len(srcs) - len(self.burned) > BURN_MAX_BACKLOG + 1:     # 밀렸다: 원본 그대로 내보내 따라잡는다
+                burner.encoder.submit(lambda seg=seg: (shutil.copyfile(self.src_dir / seg[0], self.dir / seg[0]),
+                                                       finished(seg, {"copied": 1})))
+                self.stats["burn_copied"] += 1
+            else:
+                burner.submit(self.src_dir / seg[0], self.dir / seg[0], lambda r, seg=seg: finished(seg, r))
+            done += 1
+        burner.encoder.shutdown(wait=False)
 
     # 음성 → 묶음 (에너지 기반, 무음에서 자름)
     def _read_audio(self):
@@ -477,7 +523,7 @@ class Pipeline:
         done_segments: set[str] = set()
         vtt_count = 0
         while self.running:
-            segs = self.segments()
+            segs = self.src_segments()
             if self.captions == "608":
                 fragments = []
                 for i, (name, _, seg_start) in enumerate(segs):
@@ -509,20 +555,20 @@ class Pipeline:
         work = self.dir / "cc.ts"
         try:
             with open(work, "wb") as out:
-                if prev and (self.dir / prev[0]).exists():
-                    out.write((self.dir / prev[0]).read_bytes())
-                out.write((self.dir / name).read_bytes())
+                if prev and (self.src_dir / prev[0]).exists():
+                    out.write((self.src_dir / prev[0]).read_bytes())
+                out.write((self.src_dir / name).read_bytes())
             res = subprocess.run(low_priority([
                 "ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i", f"movie={work}[out0+subcc]",
                 "-map", "0:1", "-f", "srt", "pipe:1"], WHISPER_QOS), capture_output=True, text=True, timeout=20)
         except (OSError, subprocess.TimeoutExpired):
             return []
-        offset = prev[1] if prev and (self.dir / prev[0]).exists() else 0.0
+        offset = prev[1] if prev and (self.src_dir / prev[0]).exists() else 0.0
         # 앞 구간에서 시작해 이 구간까지 이어지는 줄도 포함한다 (중복은 CaptionAssembler가 거른다)
         return [(max(a, offset) - offset, b - offset, t) for a, b, t in parse_srt(res.stdout) if b > offset + 0.05]
 
     def _record(self, key: str, value: float):
-        self.stats[key] = (self.stats[key] + [round(value, 2)])[-200:]
+        self.stats[key] = (self.stats.get(key, []) + [round(value, 2)])[-200:]
 
     def _emit(self, sentences: list[tuple[float, float, str]], made: float, source: str):
         """문장들을 한 번의 요청으로 번역해 자막으로 보낸다 (스트림 시각)."""
@@ -715,10 +761,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         MANAGER.touch()
         if name == "live.m3u8":
             return self._send(200, p.playlist().encode(), "application/vnd.apple.mpegurl")
-        if not re.fullmatch(r"s\d{6}\.ts", name) or not (p.dir / name).exists():
+        if not re.fullmatch(r"s\d{6}\.ts", name) or not p.segment_path(name).exists():
             return self._json(404, {"error": "no segment"})
         p.segment_requested(name)
-        self._send(200, (p.dir / name).read_bytes(), "video/mp2t")
+        self._send(200, p.segment_path(name).read_bytes(), "video/mp2t")
 
     def _subs(self, ch_id: str):
         p = MANAGER.get(ch_id)

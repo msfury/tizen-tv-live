@@ -8,7 +8,7 @@ const wait = ms => new Promise(r => setTimeout(r, ms));
 
 function boot(mac) {   // mac: 'off' | 'blocked' | 'on'
   const opened = [], sources = [], sent = [];
-  function el() { return { className: '', textContent: '', children: [], appendChild(c) { this.children.push(c); return c; } }; }
+  function el() { return { className: '', textContent: '', style: {}, children: [], set innerHTML(v) { this.children = []; }, appendChild(c) { this.children.push(c); return c; } }; }
   const els = { osd: el(), subtitle: el(), 'channel-panel': el(), 'channel-list': el() };
   let listener, pos = 0;
   const avplay = { open: u => opened.push(u), setDisplayRect() {}, setListener(l) { listener = l; },

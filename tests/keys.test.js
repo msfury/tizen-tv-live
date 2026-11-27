@@ -5,7 +5,7 @@ const vm = require('vm'), fs = require('fs'), path = require('path');
 const app = path.join(__dirname, '..', 'app'), withKeyup = process.argv[2] !== 'nokeyup';
 let failed = 0;
 const log = [];
-function el() { return { className: '', textContent: '', children: [], appendChild(c) { this.children.push(c); return c; } }; }
+function el() { return { className: '', textContent: '', style: {}, children: [], set innerHTML(v) { this.children = []; }, appendChild(c) { this.children.push(c); return c; } }; }
 const els = { osd: el(), subtitle: el(), 'channel-panel': el(), 'channel-list': el() };
 const handlers = {}, win = {};
 const doc = { hidden: false, getElementById: id => els[id], createElement: () => el(), createTextNode: t => ({ t }),
