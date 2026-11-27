@@ -244,12 +244,16 @@ curl http://192.168.0.49:8765/api/status     # 상태, 번역 사용량, 지연 
   - 여러 줄 블록을 묶어서 번역한다.
   - 흐르는 시세(티커)나 움직이는 글자는 건너뛴다(샘플 사이에 위치가 바뀌면 제외).
   - 같은 글자는 캐시하고, Bloomberg는 글자 수 한도를 따로 둔다.
-- 시험 코드는 저장소에 넣지 않았다.
+- 시험 코드는 저장소에 넣지 않았다. 샘플: `docs/ocr-samples/` (위: 원본, 아래: 한국어로 덮은 것).
 
 ## Google Cloud Translation
 
 번역은 **공식 API**만 쓴다. 비공식 무료 엔드포인트는 쓰지 않는다.
-- 기본은 **Advanced v3**다. 모델은 `TVLIVE_MT_MODEL=nmt`(기본) 또는 `llm`(Translation LLM, 입력·출력 글자를 각각 과금)이다.
+- 기본은 **Advanced v3 + Translation LLM**이다. `TVLIVE_MT_MODEL=nmt`로 바꿀 수 있다. LLM은 입력·출력 글자를 각각 과금하고, 월 한도도 둘을 합쳐 센다.
+- 같은 문장 비교(2026-11-27): LLM이 방송 말투·관용구에 더 낫다.
+  - "one big butterball" → NMT "완전 뚱보" / LLM "거대한 '버터볼(…칠면조)'"
+  - "Let's bring in Mark Cudmore." → NMT "불러오죠" / LLM "연결해 보겠습니다"
+  - 속도는 요청당 0.2~0.4초 더 느리다. 자막이 12초 이상 앞서 도착하므로 영향은 없다.
 - 서비스 계정에 v3 IAM 권한이 없으면 403이 나는데, 이때 **자동으로 Basic v2로 내려간다.** `/api/status`의 `translate.api`에 실제 쓰는 API가 나온다.
 
 **가격** (공식 페이지에서 확인): 매달 50만 자 무료(월 $10 크레딧), 그 이상은 100만 자당 $20. 공백과 빈 요청도 과금된다.
@@ -262,7 +266,7 @@ curl http://192.168.0.49:8765/api/status     # 상태, 번역 사용량, 지연 
 3. 서비스 계정에 **Cloud Translation API 사용자**(`roles/cloudtranslate.user`) 역할을 주고 JSON 키를 받는다.
    - v3에 필요하다(`cloudtranslate.generalModels.predict`). v2는 이 역할 없이도 동작해서, 처음에는 v2로 썼다.
    - 콘솔: IAM 및 관리자 → IAM → 액세스 권한 부여 → 주 구성원 `<서비스 계정>@<프로젝트>.iam.gserviceaccount.com` → 역할 "Cloud Translation API 사용자" → 저장.
-   - 역할을 준 뒤 `scripts/relay-agent.sh restart`를 하면 v3로 올라간다.
+   - 역할을 준 뒤 `scripts/relay-agent.sh restart`를 하면 v3로 올라간다. (2026-11-27 gcloud CLI로 부여 완료.)
 4. 키 파일을 **`keys/*.json`**에 둔다. `keys/`는 git 제외이고 권한은 700/600이다.
 5. (권장) 번역 API 할당량에서 하루 글자 수 한도를 건다.
 

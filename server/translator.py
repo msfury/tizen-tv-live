@@ -1,7 +1,7 @@
 """자막 번역기.
 
 Translator 인터페이스 뒤에 Google Cloud Translation(공식 API, Advanced v3)을 둔다.
-- 모델: "nmt"(기본 신경망 번역) 또는 "llm"(Translation LLM, 문맥 반영). 둘 다 무료 50만 자/월 이후 비슷한 단가
+- 모델: "llm"(Translation LLM, 기본: 방송 말투·관용구가 더 자연스러움) 또는 "nmt"(신경망 번역). 둘 다 무료 50만 자/월 이후 비슷한 단가
   (LLM은 입력·출력 글자를 각각 센다).
 - 서비스 계정 JSON(keys/)으로 OAuth 액세스 토큰을 받는다. JWT 서명은 macOS 기본 openssl을 쓴다.
 - 여러 줄을 한 요청으로 묶고, 같은 문장은 캐시해서 다시 보내지 않는다 (과금은 보낸 글자 수 기준).
@@ -183,7 +183,7 @@ def default_translator(root: Path, model: str | None = None) -> GoogleTranslator
     if not keys:
         raise FileNotFoundError(f"service account JSON not found in {root / 'keys'}")
     return GoogleTranslator(keys[0], root / "server" / "state" / "translate-usage.json",
-                            model=model or os.environ.get("TVLIVE_MT_MODEL", "nmt"))
+                            model=model or os.environ.get("TVLIVE_MT_MODEL", "llm"))
 
 
 if __name__ == "__main__":  # 짧은 연결 확인: python3 server/translator.py
