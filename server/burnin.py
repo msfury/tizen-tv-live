@@ -1,18 +1,22 @@
 """화면 속 외국어 글자를 영상 안에서 한국어로 바꾼다 (번인).
 
 TS 구간 하나마다:
-  1. 0.5초 간격 프레임을 뽑는다 (+ 64×36 흑백 썸네일)
-  2. 장면이 바뀌었거나, 직전 글자 자리가 바뀌었거나, 2초가 지났을 때만 tools/burnkit analyze 로
-     글자 줄·위치·배경색·글자색을 읽는다 (앵커 영상처럼 글자 없는 곳의 움직임은 무시, 나머지는 직전 결과 재사용)
+  1. 0.5초 간격 프레임을 뽑는다 (+ 480×270 흑백 비교용 프레임)
+  2. 장면이 바뀌었거나, 글자 자리가 바뀌었거나, 2초가 지났을 때만 tools/burnkit analyze 로
+     글자 줄·실제 글자 범위·대문자 높이·배경색·글자색을 읽는다
   3. 단색 띠 위 그래픽 글자만 골라 문단으로 묶고, 고유명사·숫자 문단은 원문 그대로 둔다
-  4. 앞 프레임에도 있던 문단만 번역해 덮는다 (그래픽이 들어오고 나가는 전환 중에는 원래 화면을 둔다)
-  5. 덮개 PNG(원문 자리를 배경색으로 지우고 같은 자리·색·높이로 한국어)를 원래 타임스탬프 그대로 합성해
+  4. 고정 덮개: 읽은 뒤 다음 프레임에도 자리 픽셀이 그대로인 문단(전환 중이 아님)만 번역해 덮개로 만들고,
+     그 덮개는 자리 픽셀이 바뀌기 전까지 다시 읽거나 번역하지 않고 같은 그림 그대로 계속 쓴다.
+     (글자 인식이 프레임마다 조금씩 흔들려도 화면은 흔들리지 않는다. 자리 글자가 바뀌면 즉시 뗀다.)
+  5. 덮개 PNG(원문 자리를 배경색으로 지우고 같은 자리·색·대문자 높이로 한국어)를 원래 타임스탬프 그대로 합성해
      하드웨어 인코더(h264_videotoolbox)로 다시 인코딩한다
 원문을 지운 자리에는 반드시 번역문을 채운다 (번역하지 않는 문단은 지우지도 않는다).
 """
 from __future__ import annotations
 
+import itertools
 import json
+import math
 import re
 import shutil
 import subprocess
@@ -23,18 +27,23 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 BURNKIT = ROOT / "tools" / "burnkit"           # scripts/build-ocr.sh 로 빌드
 STEP_S = 0.5                                    # 프레임 간격
-THUMB = (64, 36)
-SCENE_CHANGE = 12.0                             # 썸네일 전체 평균 밝기 차(0~255)가 이 이상이면 장면이 바뀐 것
-REGION_CHANGE = 8.0                             # 직전에 글자가 있던 자리의 평균 밝기 차가 이 이상이면 글자가 바뀐 것
+GRAY = (480, 270)                               # 비교용 흑백 프레임 (1920×1080의 1/4)
+SCENE_CHANGE = 12.0                             # 화면 전체 평균 밝기 차(0~255)가 이 이상이면 장면이 바뀐 것
+CELL = 8                                        # 자리 비교 칸 (비교용 프레임 기준 8×8 = 원래 화면 32×32, 글자 한두 개)
+CELL_CHANGE = 20.0                              # 어느 한 칸이라도 평균 밝기 차가 이 이상이면 그 자리 글자가 바뀐 것
 REFRESH_S = 2.0                                 # 변화가 없어 보여도 이 간격마다 한 번은 다시 읽는다 (빈자리에 새 그래픽)
+STABLE_S = 1.0                                  # 읽은 뒤 이만큼 그대로여야 덮는다 (나타나는 중·초 단위로 바뀌는 글자 거르기)
 SOLID_MIN = 0.75                                # 2색(배경·글자색) 픽셀 비율 하한: 그래픽 글자만
-MIN_LINE_PX = 14
+MIN_CAP_PX = 15                                 # 대문자 높이가 이보다 작은 글자(로고·사진 설명)는 건드리지 않는다
+MIN_DENS = 0.1                                  # 대문자 띠 안 글자 픽셀 비율 하한: 흐려지거나 나타나는 중인 글자는 기다린다
 
 # 화면 글자 중 번역하지 않고 그대로 둘 것: 숫자·시세, 대문자 이름표(NIKKEI, KOSPI, DOW FUT), 인명·회사명·직함
 _FUNCTION_WORDS = {"a", "an", "the", "to", "of", "in", "on", "for", "and", "or", "is", "are", "was", "were", "be",
                    "with", "by", "as", "at", "from", "after", "over", "into", "its", "not", "will", "says", "say",
                    "this", "that", "how", "why", "what", "who", "new", "more", "than", "amid", "could", "would"}
-_BULLET = re.compile(r"^[•▶►▸·\-–]\s*")
+_NAME_MARKS = {"bin", "al", "h.e", "dr", "mr", "ms", "mrs", "sir", "jr", "inc", "ltd", "corp", "plc", "llc", "ag",
+               "mgmt"}                                  # 인명 표지·회사 접미어
+_BULLET = re.compile(r"^(?:[•▶►▸·\-–]\s*|[^\w\s'\"‘“]\s+)")   # 글머리표 (▶를 "("로 읽기도 한다)
 _SENTENCE_END = re.compile(r"""[.?!]['")]*$""")
 
 
@@ -44,69 +53,129 @@ def keep_original(text: str) -> bool:
     letters = sum(c.isalpha() for c in t)
     if letters < 2 or (len(t) - letters) / len(t) > 0.4:
         return True                                   # 숫자·가격·기호 위주 (50735.00 1.01%)
+    if re.search(r"\d:\d\d", t):
+        return True                                   # 시각·남은 시간 (Next In 0:26): 계속 바뀌는 글자는 덮어 두면 멈춰 보인다
     if re.search(r"[぀-ヿ一-鿿]", t):
         return False                                  # 일본어 문장은 번역
     words = re.findall(r"[A-Za-z][A-Za-z'’&.-]*", t)
-    if len(words) <= 1:
-        return True                                   # 한 단어 이름표 (Bloomberg, KOSPI)
-    if t.upper() == t and len(words) <= 3:
-        return True                                   # 대문자 이름표 (DOW FUT, NIKKEI 225)
-    if all(w[0].isupper() for w in words) and not any(w.lower() in _FUNCTION_WORDS for w in words):
-        return True                                   # 인명·회사명·직함 (Marie Diron, Brooks Macdonald Asset Mgmt Ltd)
-    return False
+    lower = {w.lower().rstrip(".,") for w in words}
+    if len(words) <= 1 or lower & _NAME_MARKS:
+        return True                                   # 한 단어 이름표 (Bloomberg, KOSPI), 긴 인명·회사명
+    if any(w.lower() in _FUNCTION_WORDS for w in words[1:]) or not all(w[0].isupper() for w in words):
+        return False                                  # 문장·제목 (맨 앞 The는 이름에도 붙는다: THE BRIEF)
+    # 기능어 없이 모두 대문자로 시작: 짧으면 이름표·인명·직함 (DOW FUT, Marie Diron, Most Active),
+    # 길면 제목체 헤드라인 (INVESTORS WATCH TECH RALLY MOMENTUM, Top Africa Fund Manager Buys Grit's Embassy)
+    return len(words) <= (3 if t.upper() == t else 4)
+
+
+def eligible(line: dict) -> bool:
+    """덮어쓸 만한 줄인가: 또렷이 읽혔고, 단색 띠 위 그래픽 글자이며, 다 나타난 충분히 큰 글자."""
+    cap = _cap(line)
+    return (line["conf"] >= 0.5 and line["solid"] >= SOLID_MIN and cap >= MIN_CAP_PX
+            and cap >= 0.45 * line["h"] and line["dens"] >= MIN_DENS)
 
 
 def _dist(a, b) -> float:
     return sum(abs(x - y) for x, y in zip(a, b))
 
 
-def group_paragraphs(lines: list[dict]) -> list[dict]:
-    """같은 들여쓰기·글자색이고 기준선(줄 아랫선) 간격이 한 줄 정도이며 문장이 이어지면 한 문단."""
-    blocks: list[dict] = []
-    for ln in sorted(lines, key=lambda l: (l["y"] + l["h"], l["x"])):
-        for b in blocks:
-            last = b["items"][-1]
-            step = (ln["y"] + ln["h"]) - (last["y"] + last["h"])
-            unit = min(ln["h"], last["h"])
-            aligned = abs(ln["x"] - last["x"]) <= 0.8 * unit or abs(ln["x"] - b["items"][0]["x"]) <= 1.2 * unit
+def _cap(line: dict) -> int:
+    return line["cap"][1] - line["cap"][0]
+
+
+def group_paragraphs(lines: list[dict], everything: list[dict]) -> list[dict]:
+    """같은 들여쓰기·글자색이고 기준선 간격이 한 줄 정도이며 문장이 이어지면 한 문단.
+    문단마다 줄 자리(slots: 대문자 띠 위치·크기, 지울 범위 fill)와 전체 자리(rect)를 붙인다.
+    everything: 화면의 모든 글자 줄 (지울 범위가 다른 문단·남겨 둘 글자를 침범하지 않게)."""
+    groups: list[list[dict]] = []
+    for ln in sorted(lines, key=lambda l: (l["cap"][1], l["ink"][0])):
+        for g in groups:
+            last = g[-1]
+            unit = min(_cap(ln), _cap(last))
+            step = ln["cap"][1] - last["cap"][1]
+            aligned = abs(ln["ink"][0] - last["ink"][0]) <= unit or abs(ln["ink"][0] - g[0]["ink"][0]) <= 1.5 * unit
             continues = not _SENTENCE_END.search(last["text"].strip()) or ln["text"][:1].islower()
-            if (aligned and 0.6 * unit <= step <= 1.6 * unit and _dist(ln["fg"], last["fg"]) <= 0.35 and continues
+            if (aligned and 0.9 * unit <= step <= 2.0 * unit and _dist(ln["fg"], last["fg"]) <= 0.35 and continues
                     and not _BULLET.match(ln["text"])):
-                b["items"].append(ln)
+                g.append(ln)
                 break
         else:
-            blocks.append({"items": [ln]})
-    for b in blocks:
-        items = b["items"]
-        mh = min(i["h"] for i in items)              # 악센트 등으로 커진 상자 대신 문단에서 가장 작은 줄 높이
+            groups.append([ln])
+    blocks = []
+    for items in groups:
+        mine = {id(i) for i in items}
+        others = [o for o in everything if id(o) not in mine]
+        cap = sorted(map(_cap, items))[len(items) // 2]
         slots = []
         for i in items:
-            x, w = i["x"], i["w"]
-            if _BULLET.match(i["text"]):               # 글머리표는 남기고 그 뒤부터 덮는다
-                x, w = x + 0.9 * mh, w - 0.9 * mh
-            slots.append({"x": x, "y": i["y"] + i["h"] - mh, "w": w, "h": mh, "bg": i["bg"]})
-        b["text"] = " ".join(_BULLET.sub("", " ".join(i["text"] for i in items)).split())
-        b["fg"] = items[0]["fg"]
-        b["slots"] = slots
+            x0 = i["ink"][0] + (1.15 * cap if _BULLET.match(i["text"]) else 0)   # 글머리표는 남기고 그 뒤부터
+            slots.append({"x": x0, "y": i["cap"][0], "w": i["ink"][2] - x0, "h": _cap(i), "bg": i["bg"],
+                          "fill": fill_rect(i, x0, others)})
+        fills = [s["fill"] for s in slots]
+        blocks.append({"text": " ".join(_BULLET.sub("", " ".join(i["text"] for i in items)).split()),
+                       "fg": items[0]["fg"], "dens": sorted(i["dens"] for i in items)[len(items) // 2],
+                       "slots": slots,
+                       "rect": (min(f[0] for f in fills), min(f[1] for f in fills),
+                                max(f[0] + f[2] for f in fills), max(f[1] + f[3] for f in fills))})
     return blocks
 
 
-def fill_rect(slot: dict, items: list[dict]) -> list[float]:
-    """지울 영역 = 줄 자리 + 여백. 위아래 다른 글자 줄과 겹치면 그 앞에서 자른다 (이웃 줄을 지우지 않게)."""
-    padv, padh = slot["h"] * 0.12, slot["h"] * 0.25
-    top, bottom = slot["y"] - padv, slot["y"] + slot["h"] + padv
-    for o in items:
-        if not (o["x"] < slot["x"] + slot["w"] and o["x"] + o["w"] > slot["x"]):
-            continue
-        if o["y"] + o["h"] <= slot["y"] + 2:
-            top = max(top, o["y"] + o["h"] + 1)
-        elif o["y"] >= slot["y"] + slot["h"] - 2:
-            bottom = min(bottom, o["y"] - 1)
-    return [slot["x"] - padh, top, slot["w"] + 2 * padh, bottom - top]
+def fill_rect(line: dict, x0: float, others: list[dict]) -> list[float]:
+    """지울 영역 [x, y, w, h] = 실제 글자 범위 + 여백. 다른 문단·남겨 둘 글자 앞에서 자른다."""
+    _, y0, x1, y1 = line["ink"]
+    top, base = line["cap"]
+    m = max(2.0, (base - top) * 0.1)
+    left, up, right, down = x0 - m, y0 - m, x1 + m, y1 + m
+    for o in others:
+        ox0, oy0, ox1, oy1 = o["ink"]
+        if ox0 < right and ox1 > left:                 # 위아래 이웃
+            if o["cap"][1] <= top:
+                up = max(up, oy1)
+            elif o["cap"][0] >= base:
+                down = min(down, oy0)
+        elif oy0 < down and oy1 > up:                  # 같은 높이 옆 글자
+            if ox1 <= x0:
+                left = max(left, ox1)
+            elif ox0 >= x1:
+                right = min(right, ox0)
+    return [left, up, right - left, down - up]
+
+
+def _crop(gray: bytes, rect) -> list[bytes]:
+    """1920×1080 좌표 사각형 (x0, y0, x1, y1) 자리의 비교용 흑백 픽셀 (행 목록)."""
+    gw, gh = GRAY
+    k = gw / 1920
+    x0, y0 = max(0, int(rect[0] * k)), max(0, int(rect[1] * k))
+    x1, y1 = min(gw, max(x0 + 1, math.ceil(rect[2] * k))), min(gh, max(y0 + 1, math.ceil(rect[3] * k)))
+    return [gray[y * gw + x0:y * gw + x1] for y in range(y0, y1)]
+
+
+def _diff(a: bytes, b: bytes) -> float:
+    return sum(abs(x - y) for x, y in zip(a, b)) / max(1, len(a))
+
+
+def _changed_cells(a: list[bytes], b: list[bytes]) -> bool:
+    """두 자리 픽셀에서 어느 한 칸이라도 바뀌었나 (자리 전체 평균이 아니라 칸별: 숫자 하나 바뀐 것도 잡는다)."""
+    rows = [[abs(x - y) for x, y in zip(ra, rb)] for ra, rb in zip(a, b)]
+    for y in range(0, len(rows), CELL):
+        band = rows[y:y + CELL]
+        for x in range(0, len(band[0]), CELL):
+            cell = [v for r in band for v in r[x:x + CELL]]
+            if sum(cell) >= CELL_CHANGE * len(cell):
+                return True
+    return False
+
+
+def _overlap(a, b) -> float:
+    return max(0, min(a[2], b[2]) - max(a[0], b[0])) * max(0, min(a[3], b[3]) - max(a[1], b[1]))
+
+
+def _area(r) -> float:
+    return (r[2] - r[0]) * (r[3] - r[1])
 
 
 class BurnIn:
-    """채널 하나의 구간들을 차례로 번인한다. 프레임 간 상태(직전 썸네일·문단)를 이어 간다."""
+    """채널 하나의 구간들을 차례로 번인한다. 프레임 간 상태(고정 덮개·후보·직전 읽기)를 이어 간다."""
 
     def __init__(self, work: Path, translator, lang: str, wrap, chars_per_hour: int):
         self.work = work
@@ -117,12 +186,13 @@ class BurnIn:
         self.chars_per_hour = chars_per_hour
         self.hour_start, self.hour_chars = time.time(), 0
         self.translated: set[str] = set()
-        self.last_thumb: bytes | None = None
-        self.last_items: list[dict] = []
-        self.since_read = REFRESH_S                    # 마지막으로 글자를 읽은 뒤 지난 시간 (초)
-        self.prev_seen: set[str] = set()
-        self.prev_key: str | None = None
-        self.prev_overlay: Path | None = None
+        self.last_gray: bytes | None = None             # 마지막으로 글자를 읽은 프레임
+        self.watch: list[tuple] = []                    # 그때 읽은 번역할 문단 자리 (자리 변화 감시용)
+        self.since_read = REFRESH_S                     # 마지막으로 글자를 읽은 뒤 지난 시간 (초)
+        self.patches: list[dict] = []                   # 고정 덮개: {id, rect, ref(자리 픽셀), spec(그릴 문단)}
+        self.candidates: list[dict] = []                # 읽었지만 아직 덮지 않은 문단 (STABLE_S 동안 그대로면 덮개로)
+        self.ids = itertools.count()
+        self.drawn: tuple[tuple[int, ...], Path] | None = None
         self.n = 0
         self.pool = ThreadPoolExecutor(max_workers=3)       # 프레임 글자 읽기
         self.encoder = ThreadPoolExecutor(max_workers=1)    # 합성·인코딩 (구간 순서 유지, 다음 구간 준비와 겹침)
@@ -158,35 +228,34 @@ class BurnIn:
         frames_dir = self.work / "frames"
         shutil.rmtree(frames_dir, ignore_errors=True)
         frames_dir.mkdir(parents=True)
-        tw, th = THUMB
+        gw, gh = GRAY
         t0 = time.time()
-        thumbs = self._run(["ffmpeg", "-nostdin", "-loglevel", "error", "-hwaccel", "videotoolbox", "-i", str(src),
-                            "-filter_complex", f"[0:v]fps={1 / STEP_S},split=2[f][t];[t]scale={tw}:{th},format=gray[g]",
-                            "-map", "[f]", "-q:v", "2", str(frames_dir / "f_%03d.jpg"),
-                            "-map", "[g]", "-f", "rawvideo", "pipe:1"]).stdout
+        grays = self._run(["ffmpeg", "-nostdin", "-loglevel", "error", "-hwaccel", "videotoolbox", "-i", str(src),
+                           "-filter_complex", f"[0:v]fps={1 / STEP_S},split=2[f][g];[g]scale={gw}:{gh},format=gray[s]",
+                           "-map", "[f]", "-q:v", "2", str(frames_dir / "f_%03d.jpg"),
+                           "-map", "[s]", "-f", "rawvideo", "pipe:1"]).stdout
         frames = sorted(frames_dir.glob("f_*.jpg"))
-        size = tw * th
-        thumbs = [thumbs[i * size:(i + 1) * size] for i in range(len(frames))]
+        size = gw * gh
+        grays = [grays[i * size:(i + 1) * size] for i in range(len(frames))]
         t1 = time.time()
 
-        # 글자를 다시 읽을 프레임만 고른다 (읽을 때의 글자 자리 기준으로 다음 프레임 변화를 본다)
-        todo, last, regions = [], self.last_thumb, self._regions(self.last_items)
-        for i, t in enumerate(thumbs):
+        # 글자를 다시 읽을 프레임만 고른다 (마지막으로 읽은 프레임과 비교: 서서히 바뀌는 것도 잡힌다)
+        todo, ref = [], self.last_gray
+        regions = self.watch + [p["rect"] for p in self.patches]
+        for i, g in enumerate(grays):
             self.since_read += STEP_S
-            if last is None or self.since_read >= REFRESH_S or self._changed(t, last, regions):
+            if ref is None or self.since_read >= REFRESH_S or self._changed(g, ref, regions):
                 todo.append(i)
-                last, self.since_read = t, 0.0
+                ref, self.since_read = g, 0.0
         analyzed = dict(zip(todo, self.pool.map(self._analyze, [frames[i] for i in todo])))
-        self.last_thumb = last
+        self.last_gray = ref
         t2 = time.time()
 
         concat, boxes = [], 0
-        for i in range(len(frames)):
-            if i in analyzed:
-                self.last_items = analyzed[i]
-            overlay, nboxes = self._overlay_for(self.last_items)
-            boxes = max(boxes, nboxes)
-            concat += [f"file '{overlay}'", f"duration {STEP_S}"]
+        for i, g in enumerate(grays):
+            self._track(g, analyzed.get(i), lambda i=i: self._analyze(frames[i]))
+            concat += [f"file '{self._draw()}'", f"duration {STEP_S}"]
+            boxes = max(boxes, len(self.patches))
         listing = self.work / f"{src.stem}.txt"
         listing.write_text("ffconcat version 1.0\n" + "\n".join(concat) + "\n")
         t3 = time.time()
@@ -212,47 +281,65 @@ class BurnIn:
         job.pop("listing")
 
     @staticmethod
-    def _regions(lines: list[dict]) -> list[tuple[int, int, int, int]]:
-        """글자 줄 자리를 썸네일 좌표로 (1920×1080 → 64×36)."""
-        tw, th = THUMB
-        return [(int(l["x"] * tw / 1920), int(l["y"] * th / 1080),
-                 max(int(l["x"] * tw / 1920) + 1, int((l["x"] + l["w"]) * tw / 1920)),
-                 max(int(l["y"] * th / 1080) + 1, int((l["y"] + l["h"]) * th / 1080))) for l in lines]
-
-    @staticmethod
-    def _changed(t: bytes, last: bytes, regions: list[tuple[int, int, int, int]]) -> bool:
-        tw = THUMB[0]
-        if sum(abs(a - b) for a, b in zip(t, last)) / len(t) >= SCENE_CHANGE:
+    def _changed(g: bytes, ref: bytes, regions: list) -> bool:
+        if _diff(g[::7], ref[::7]) >= SCENE_CHANGE:
             return True
-        for x0, y0, x1, y1 in regions:
-            idx = [y * tw + x for y in range(y0, y1) for x in range(x0, x1)]
-            if sum(abs(t[i] - last[i]) for i in idx) / len(idx) >= REGION_CHANGE:
-                return True
-        return False
+        return any(_changed_cells(_crop(g, r), _crop(ref, r)) for r in regions)
 
     def _analyze(self, frame: Path) -> list[dict]:
-        items = json.loads(self._run([str(BURNKIT), "analyze", str(frame), self.langs], text=True).stdout)
-        return [l for l in items if l["conf"] >= 0.5 and l["solid"] >= SOLID_MIN and l["h"] >= MIN_LINE_PX]
+        return json.loads(self._run([str(BURNKIT), "analyze", str(frame), self.langs], text=True).stdout)
 
-    def _overlay_for(self, lines: list[dict]) -> tuple[Path, int]:
-        """줄들 → 문단 → (앞 프레임에도 있던 것만) 번역 → 덮개 PNG. 같은 화면이면 직전 덮개를 재사용."""
-        blocks = [b for b in group_paragraphs(lines) if not keep_original(b["text"])]
-        seen = {b["text"] for b in blocks}
-        blocks = [b for b in blocks if b["text"] in self.prev_seen]
-        self.prev_seen = seen
-        key = "|".join(b["text"] for b in blocks)
-        if key == self.prev_key and self.prev_overlay:
-            return self.prev_overlay, len(blocks)
-        blocks = self._within_budget(blocks)
-        kos = self.translator.translate([b["text"] for b in blocks], source=self.lang) if blocks else []
-        spec = [{"slots": [s | {"fill": fill_rect(s, lines)} for s in b["slots"]], "fg": b["fg"], "ko": ko}
-                for b, ko in zip(blocks, kos) if ko and ko != b["text"]]
+    def _track(self, gray: bytes, items: list[dict] | None, read) -> None:
+        """고정 덮개 갱신 (프레임마다).
+        - 자리 픽셀이 바뀐 덮개는 바로 뗀다
+        - STABLE_S 동안 그대로인 후보는 번역해 덮개로 만든다 (나타나는 중·초 단위로 바뀌는 글자는 덮지 않는다)
+        - 글자를 읽은 프레임이면 아직 덮개·후보가 없는 문단을 새 후보로 둔다.
+          덮개·후보가 바뀌어 떨어졌는데 이번 프레임을 읽지 않았으면 지금 읽는다 (새 글자를 바로 잡도록)."""
+        kept = [p for p in self.patches if not _changed_cells(_crop(gray, p["rect"]), p["ref"])]
+        steady = [c for c in self.candidates if not _changed_cells(_crop(gray, c["rect"]), c["ref"])]
+        lost = len(kept) < len(self.patches) or len(steady) < len(self.candidates)
+        self.patches = kept
+        for c in steady:
+            c["age"] += STEP_S
+        self.candidates = [c for c in steady if c["age"] < STABLE_S]
+        self._adopt([c for c in steady if c["age"] >= STABLE_S])
+        if items is None and lost:
+            items = read()
+        if items is None:
+            return
+        blocks = [b for b in group_paragraphs([l for l in items if eligible(l)], items) if not keep_original(b["text"])]
+        self.watch = [b["rect"] for b in blocks]
+        for b in blocks:
+            if any(_overlap(b["rect"], c["rect"]) > 0 for c in self.candidates):
+                continue                                # 이미 지켜보는 중
+            hits = [p for p in self.patches if _overlap(b["rect"], p["rect"]) > 0]
+            if sum(_overlap(b["rect"], p["rect"]) for p in hits) >= 0.8 * _area(b["rect"]):
+                continue                                # 이미 덮여 있다 (인식 글자가 조금 달라도 같은 자리·같은 픽셀)
+            # 덮개보다 넓게 잡힌 문단(놓쳤던 줄까지 읽힘)은 덮개를 넓혀 바꾼다: 좁아지는 쪽으로는 바꾸지 않는다
+            self.candidates.append(b | {"ref": _crop(gray, b["rect"]), "age": 0.0, "replaces": {p["id"] for p in hits}})
+
+    def _adopt(self, ready: list[dict]) -> None:
+        """후보 문단을 번역해 고정 덮개로 만든다 (넓어진 문단이면 겹치던 덮개를 대신한다)."""
+        ready = self._within_budget(ready)
+        kos = self.translator.translate([c["text"] for c in ready], source=self.lang) if ready else []
+        for c, ko in zip(ready, kos):
+            if not ko or ko == c["text"]:
+                continue
+            self.patches = [p for p in self.patches if p["id"] not in c["replaces"]]
+            self.patches.append({"id": next(self.ids), "rect": c["rect"], "ref": c["ref"],
+                                 "spec": {"slots": c["slots"], "fg": c["fg"], "dens": c["dens"], "ko": ko}})
+
+    def _draw(self) -> Path:
+        """지금 덮개들을 한 장으로. 덮개 구성이 같으면 직전 그림을 그대로 쓴다."""
+        key = tuple(p["id"] for p in self.patches)
+        if self.drawn and self.drawn[0] == key:
+            return self.drawn[1]
         self.n += 1
         js, png = self.work / f"ov_{self.n % 64:02d}.json", self.work / f"ov_{self.n % 64:02d}.png"
-        js.write_text(json.dumps(spec, ensure_ascii=False))
+        js.write_text(json.dumps([p["spec"] for p in self.patches], ensure_ascii=False))
         self._run([str(BURNKIT), "overlay", str(js), str(png)])
-        self.prev_key, self.prev_overlay = key, png
-        return png, len(spec)
+        self.drawn = (key, png)
+        return png
 
     def _within_budget(self, blocks: list[dict]) -> list[dict]:
         """화면 글자 번역 글자 수 한도: 넘으면 이미 번역한 문단만 덮는다 (캐시라 추가 비용 없음)."""
