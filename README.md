@@ -88,6 +88,18 @@ curl http://127.0.0.1:9333/json                              # webSocketDebugger
 | (블로그) `install failed[118]` | 인증서 폴더의 `device-profile.xml`을 `/home/owner/share/tmp/sdk_tools/`에 push한 뒤 재시도 |
 | (블로그) `execute`가 `closed` | `sdb shell 0 was_execute TvLive0001.TvLive` ([Samsung/Tizen.Issues#120](https://github.com/Samsung/Tizen.Issues/issues/120)) |
 
+## MBC·SBS 조사 (2026-11-27): 추가하지 않음
+
+원칙: 공식 사이트가 로그인 없이 무료로 주는 스트림만 쓴다. DRM, 로그인, 유료, 외부 플레이어 차단은 우회하지 않는다.
+
+| 채널 | 공식 웹 플레이어 | 앱에서 직접 호출 | 판정 |
+|---|---|---|---|
+| KBS 1TV/2TV | 로그인 없이 재생 | API가 CORS `*`이고, 토큰 붙은 m3u8을 그대로 준다 | **사용** |
+| MBC | `onair.imbc.com`에서 로그인 없이 재생된다. 다만 `ottlive_pre_sd/preview_sd.stream`(SD 미리보기 스트림)이고, 플레이어가 HMAC/RSA 서명 라이브러리를 로드한다 | `mediaapi.imbc.com/Player/OnAirURLUtil?type=m&t=<ms>`를 공식 페이지와 같은 파라미터로 불러도 `{"Msg":"Not Allow","MediaInfo":null}`. 요청 출처(Referer/Origin)로 외부 플레이어를 막는다 | **불가** (외부 플레이어 차단) |
+| SBS | `sbs.co.kr/live/S01`이 비로그인 상태에서 "재생오류" | `apis.sbs.co.kr/play-api/1.0/onair/channel/S01` 응답의 720p 소스에 `required_login=Y`, `required_payment=Y`, `payment_text=유료`가 붙어 있다 | **불가** (로그인과 이용권 필요) |
+
+MBC·SBS를 넣으려면 각 방송사의 공식 경로가 필요하다. 공식 TV 앱(삼성 앱스), 계정과 이용권, 또는 제휴 API다. 지상파 튜너(안테나)로 보는 것이 가장 간단하다.
+
 ## 참고
 
 - [TV 기기 연결](https://developer.samsung.com/smarttv/develop/getting-started/using-sdk/tv-device.html)
