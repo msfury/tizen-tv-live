@@ -16,11 +16,15 @@ const avplay = { open: u => log.push('open ' + u.split('/')[2]), setDisplayRect(
 class XHR { open(m, u) { this.u = u; } send() { setTimeout(() => { this.status = 200;
   this.responseText = this.u.includes('kbs') ? JSON.stringify({ channel_item: [{ media_type: 'tv', service_url: 'https://kbs.example/' + this.u.split('/').pop() + '.m3u8?t' }] }) : 'https://mbn.example/x.m3u8?sig';
   this.onload(); }, 5); } }
-const ctx = vm.createContext({ webapis: { avplay }, document: doc, XMLHttpRequest: XHR, setTimeout, clearTimeout, setInterval, clearInterval, Date, console, localStorage: { getItem: () => null, setItem() {} },
+const store = {};                                                     // 앱을 다시 켜도 남는 저장소
+const boot = () => { const ctx = vm.createContext({ webapis: { avplay }, document: doc, XMLHttpRequest: XHR, setTimeout, clearTimeout, setInterval, clearInterval, Date, console,
+  localStorage: { getItem: k => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = String(v); } },
   tizen: { tvinputdevice: { registerKey() {}, getSupportedKeys: () => [{ name: 'ChannelUp', code: 427 }, { name: 'ChannelDown', code: 428 }, { name: 'ChannelList', code: 10073 }] },
            application: { getCurrentApplication: () => ({ exit: () => log.push('EXIT') }) } },
   window: { addEventListener: (t, f) => { win[t] = f; } } });
-for (const f of ['js/channels.js', 'js/main.js']) vm.runInContext(fs.readFileSync(path.join(app, f), 'utf8'), ctx);
+  for (const f of ['js/channels.js', 'js/main.js']) vm.runInContext(fs.readFileSync(path.join(app, f), 'utf8'), ctx);
+  win.load(); };
+boot();
 const wait = ms => new Promise(r => setTimeout(r, ms));
 const ev = code => ({ keyCode: code, preventDefault() {} });
 const down = c => handlers.keydown(ev(c)), up = c => withKeyup && handlers.keyup(ev(c));
@@ -30,7 +34,7 @@ const sel = () => els['channel-list'].children.findIndex(li => /selected/.test(l
 async function hold(c, ms) { down(c); for (let t = 500; t < ms; t += 100) { await wait(t === 500 ? 500 : 100); down(c); } await wait(50); up(c); }
 const check = (name, ok, info) => { failed += ok ? 0 : 1; console.log((ok ? 'PASS ' : 'FAIL ') + name + '  [' + info + ']'); };
 (async () => {
-  win.load(); await wait(100);
+  await wait(100);
   check('시작 채널 1', osd() === '1', osd());
   down(427); await wait(80); up(427); await wait(withKeyup ? 100 : 700);
   check('짧게 CH▲ → 2번', osd() === '2' && panel() === 'closed', osd() + ' ' + panel());
@@ -50,6 +54,7 @@ const check = (name, ok, info) => { failed += ok ? 0 : 1; console.log((ok ? 'PAS
   down(40); await wait(100); check('시청 중 ▼ → 3번', osd() === '3', osd());
   down(10073); await wait(50); check('채널목록 키 → 열림', panel() === 'OPEN', panel());
   down(10073); await wait(50); check('채널목록 키 다시 → 닫힘', panel() === 'closed', panel());
+  boot(); await wait(100); check('다시 켜면 마지막 채널(3번)로 시작', osd() === '3', osd());
   down(10009); check('목록 닫힌 상태 뒤로 → 앱 종료', log.includes('EXIT'), log.slice(-1));
   process.exit(failed ? 1 : 0);
 })();

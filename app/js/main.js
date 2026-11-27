@@ -23,8 +23,19 @@
     var osdEl = document.getElementById('osd');
     var osdTimer = null;
 
+    // 마지막으로 본 채널: 다시 켜면 그 채널로 시작한다. 채널 순서가 바뀌어도 맞도록 이름으로 기억한다.
+    var LAST_CHANNEL_KEY = 'lastChannel';
+    function lastChannel() {
+        var name = null;
+        try { name = localStorage.getItem(LAST_CHANNEL_KEY); } catch (e) { /* 저장소를 못 쓰면 첫 채널 */ }
+        for (var i = 0; i < CHANNELS.length; i++) {
+            if (CHANNELS[i].name === name) { return i; }
+        }
+        return 0;
+    }
+
     var state = {
-        index: 0,       // CHANNELS 내 현재 채널
+        index: lastChannel(),   // CHANNELS 내 현재 채널
         retries: 0,
         session: 0,     // start()마다 증가. 이전 세션의 늦은 콜백을 무시하는 데 사용
         retryTimer: null,
@@ -170,6 +181,7 @@
     function start() {
         var session = ++state.session;
         var channel = CHANNELS[state.index];
+        try { localStorage.setItem(LAST_CHANNEL_KEY, channel.name); } catch (e) { /* 기억 못 해도 재생은 한다 */ }
         if (channel.type !== 'relay') { releaseRelay(); }
         var label = (state.index + 1) + '  ' + channel.name;
         var current = function () { return session === state.session; };
