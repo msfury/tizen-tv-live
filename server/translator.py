@@ -1,6 +1,8 @@
 """자막 번역기.
 
-Translator 인터페이스 뒤에 Google Cloud Translation(공식 API, Basic v2 / NMT)을 둔다.
+Translator 인터페이스 뒤에 Google Cloud Translation(공식 API, Advanced v3)을 둔다.
+- 모델: "nmt"(기본 신경망 번역) 또는 "llm"(Translation LLM, 문맥 반영). 둘 다 무료 50만 자/월 이후 비슷한 단가
+  (LLM은 입력·출력 글자를 각각 센다).
 - 서비스 계정 JSON(keys/)으로 OAuth 액세스 토큰을 받는다. JWT 서명은 macOS 기본 openssl을 쓴다.
 - 여러 줄을 한 요청으로 묶고, 같은 문장은 캐시해서 다시 보내지 않는다 (과금은 보낸 글자 수 기준).
 - 이번 달 보낸 글자 수를 기록하고, 월 한도를 넘으면 번역을 멈춘다 (무료 50만 자 안에서 쓰기 위한 안전장치).
@@ -14,6 +16,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from collections import OrderedDict
@@ -21,7 +24,12 @@ from pathlib import Path
 from typing import Protocol
 
 TOKEN_SCOPE = "https://www.googleapis.com/auth/cloud-translation"
-TRANSLATE_URL = "https://translation.googleapis.com/language/translate/v2"
+V3_URL = "https://translation.googleapis.com/v3/projects/{project}/locations/{location}:translateText"
+V2_URL = "https://translation.googleapis.com/language/translate/v2"   # v3 IAM 권한이 없을 때 대체
+MODELS = {   # 모델 → (위치, 모델 경로 끝)
+    "nmt": ("global", "general/nmt"),
+    "llm": ("us-central1", "general/translation-llm"),
+}
 
 
 class Translator(Protocol):
@@ -53,6 +61,7 @@ def _rs256_sign(message: bytes, private_key_pem: str) -> bytes:
 class _ServiceAccountToken:
     def __init__(self, key_file: Path):
         self._key = json.loads(key_file.read_text())
+        self.project = self._key["project_id"]
         self._token = ""
         self._expires = 0.0
         self._lock = threading.Lock()
@@ -108,16 +117,19 @@ class _MonthlyUsage:
 
 
 class GoogleTranslator:
-    def __init__(self, key_file: Path, usage_file: Path, monthly_char_limit: int = 450_000,
+    def __init__(self, key_file: Path, usage_file: Path, model: str = "nmt", monthly_char_limit: int = 450_000,
                  cache_size: int = 2000):
         self._token = _ServiceAccountToken(key_file)
+        self.model = model
+        self.api = "v3"     # 서비스 계정에 v3 IAM 권한이 없으면 v2로 내려간다
         self._usage = _MonthlyUsage(usage_file)
         self._limit = monthly_char_limit
         self._cache: OrderedDict[tuple[str, str, str], str] = OrderedDict()
         self._cache_size = cache_size
 
     def usage(self) -> dict:
-        return {"month_chars": self._usage.used(), "limit": self._limit}
+        return {"month_chars": self._usage.used(), "limit": self._limit, "api": self.api,
+                "model": self.model if self.api == "v3" else "nmt"}
 
     def translate(self, lines: list[str], source: str, target: str = "ko") -> list[str]:
         lines = [" ".join(l.split()) for l in lines]                     # 공백 정리 (공백도 과금)
@@ -126,14 +138,10 @@ class GoogleTranslator:
             chars = sum(len(l) for l in todo)
             if self._usage.used() + chars > self._limit:
                 raise BudgetExceeded(f"monthly limit {self._limit} chars reached")
-            body = json.dumps({"q": todo, "source": source, "target": target, "format": "text"}).encode()
-            req = urllib.request.Request(TRANSLATE_URL, body, {
-                "Authorization": "Bearer " + self._token.get(),
-                "Content-Type": "application/json; charset=utf-8",
-            })
-            with urllib.request.urlopen(req, timeout=15) as r:
-                out = [t["translatedText"] for t in json.load(r)["data"]["translations"]]
-            self._usage.add(chars)
+            out = self._request_v3(todo, source, target) if self.api == "v3" else None
+            if out is None:
+                out = self._request_v2(todo, source, target)
+            self._usage.add(chars + (sum(len(t) for t in out) if self.api == "v3" and self.model == "llm" else 0))
             for src, dst in zip(todo, out):
                 self._cache[(src, source, target)] = dst
             while len(self._cache) > self._cache_size:
@@ -141,11 +149,41 @@ class GoogleTranslator:
         return [self._cache.get((l, source, target), "") if l else "" for l in lines]
 
 
-def default_translator(root: Path) -> GoogleTranslator:
+    def _post(self, url: str, payload: dict) -> dict:
+        req = urllib.request.Request(url, json.dumps(payload).encode(), {
+            "Authorization": "Bearer " + self._token.get(),
+            "Content-Type": "application/json; charset=utf-8",
+        })
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return json.load(r)
+
+    def _request_v3(self, todo: list[str], source: str, target: str) -> list[str] | None:
+        location, model_path = MODELS[self.model]
+        project = self._token.project
+        try:
+            res = self._post(V3_URL.format(project=project, location=location), {
+                "contents": todo, "sourceLanguageCode": source, "targetLanguageCode": target,
+                "mimeType": "text/plain", "model": f"projects/{project}/locations/{location}/models/{model_path}",
+            })
+        except urllib.error.HTTPError as e:
+            if e.code != 403:
+                raise
+            self.api = "v2"   # IAM 역할(Cloud Translation API 사용자)이 생기면 서비스 재시작으로 v3 복귀
+            print("translate: v3 permission denied, falling back to v2", flush=True)
+            return None
+        return [t["translatedText"] for t in res["translations"]]
+
+    def _request_v2(self, todo: list[str], source: str, target: str) -> list[str]:
+        res = self._post(V2_URL, {"q": todo, "source": source, "target": target, "format": "text"})
+        return [t["translatedText"] for t in res["data"]["translations"]]
+
+
+def default_translator(root: Path, model: str | None = None) -> GoogleTranslator:
     keys = sorted((root / "keys").glob("*.json"))
     if not keys:
         raise FileNotFoundError(f"service account JSON not found in {root / 'keys'}")
-    return GoogleTranslator(keys[0], root / "server" / "state" / "translate-usage.json")
+    return GoogleTranslator(keys[0], root / "server" / "state" / "translate-usage.json",
+                            model=model or os.environ.get("TVLIVE_MT_MODEL", "nmt"))
 
 
 if __name__ == "__main__":  # 짧은 연결 확인: python3 server/translator.py
