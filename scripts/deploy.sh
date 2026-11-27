@@ -16,7 +16,10 @@ TARGET="$TV_IP:26101"
 rm -rf "$ROOT/app/.buildResult" "$ROOT/dist"
 tizen build-web -- "$ROOT/app"
 tizen package -t wgt -s "$PROFILE" -o "$ROOT/dist" -- "$ROOT/app/.buildResult"
-WGT=$(basename "$(ls "$ROOT"/dist/*.wgt)")
+# 패키지 이름은 <name>("TV Live")에서 나온다. 공백이 있으면 tizen install이
+# 원인 표시 없이 실패하므로 공백 없는 이름으로 바꾼다.
+WGT=TvLive.wgt
+mv "$ROOT"/dist/*.wgt "$ROOT/dist/$WGT"
 
 sdb connect "$TARGET"
 tizen install -s "$TARGET" -n "$WGT" -- "$ROOT/dist"

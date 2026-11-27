@@ -52,30 +52,41 @@ scripts/deploy.sh   빌드 → 서명 → 설치 → 실행
 - `start()`마다 세션 번호를 올려서, 이전 세션의 늦게 도착한 콜백(fetch, 타이머, AVPlay 이벤트)은 무시한다.
 - 구형 엔진 호환을 위해 ES5만 쓴다.
 
-## 남은 작업
+## 진행 상황 (2026-11-27)
 
-1. **Tizen Studio 설치** (승인 대기 중)
-   - Tizen Studio CLI, Samsung TV Extensions, Samsung Certificate Extension
-   - `~/tizen-studio` 기본 경로. 다른 경로면 `TIZEN_HOME`을 지정한다.
-2. **TV 연결 확인**
-   - `sdb connect 192.168.0.29:26101`
-   - `sdb capability`로 Tizen 버전 확인
-   - `sdb -s 192.168.0.29:26101 shell 0 getduid`로 DUID 획득
-     - 원격 API의 `uuid:…` 값이 아니다.
-3. **인증서**
-   - Certificate Manager에서 Samsung → TV 유형을 고른다.
-   - Author 인증서와 Distributor 인증서(Public, 위 DUID 등록)를 만든다. Samsung 계정 로그인은 직접 한다.
-   - 결과물은 `certs/`나 Tizen Studio 데이터 경로에 둔다. git에는 넣지 않는다 (`.gitignore`).
-4. **배포**: `TV_IP=192.168.0.29 PROFILE=<보안 프로필명> ./scripts/deploy.sh`
-5. **실기 검증**: 장시간 재생 시 토큰 만료가 실제로 어떤 이벤트로 나타나는지, TV 재부팅 후 동작, Wi-Fi 끊김 후 복구
+- [x] Tizen Studio 6.1 CLI를 `~/tizen-studio`에 설치
+  - Apple Silicon에서는 **Rosetta 2 필요**: SDK의 JDK와 `sdb`가 x86_64 전용이다.
+  - TV Extensions(WebAppDevelopment, Tools, Resources)와 Samsung Certificate Extension 설치
+- [x] TV 연결: `sdb connect 192.168.0.29:26101`. Tizen 5.5, armv7
+- [x] Samsung TV 인증서 프로필 `tv-live`
+  - Author와 Distributor(Public, DUID 등록)
+  - 인증서 원본은 `~/SamsungCertificate/tv-live`, 백업은 `~/Documents/tizen-cert-backup/` (700)
+- [x] 배포: `TV_IP=192.168.0.29 PROFILE=tv-live ./scripts/deploy.sh`
+- [x] TV에서 KBS 1TV 재생 확인
+  - 웹 인스펙터에서 `avplay.getState()`가 `PLAYING`이고, 재생 시간이 실시간으로 늘어난다.
+- [ ] 장시간 재생 시 토큰 만료가 실제로 어떤 이벤트로 나타나는지 확인
+- [ ] TV 재부팅 후 동작, Wi-Fi 끊김 후 복구 확인
 
-### 설치가 막힐 때 (블로그에 나온 Tizen 3 사례)
+### 재생 확인 방법
+
+TV의 dlog가 꺼져 있어서(`log_enable:disabled`) 디버그 실행과 웹 인스펙터로 본다.
+
+```bash
+sdb -s 192.168.0.29:26101 shell 0 debug TvLive0001.TvLive   # → port: NNNNN
+sdb -s 192.168.0.29:26101 forward tcp:9333 tcp:NNNNN
+curl http://127.0.0.1:9333/json                              # webSocketDebuggerUrl
+```
+
+그다음 Chrome에서 `devtoolsFrontendUrl`을 열거나 CDP로 `webapis.avplay.getState()`를 평가한다.
+
+### 설치가 막힐 때
 
 | 증상 | 대처 |
 |---|---|
-| `sdb install`이 100% 전송 후 `closed` | `sdb push`로 올린 뒤 `sdb shell 0 vd_appinstall TvLive0001.TvLive <경로>` |
-| `install failed[118]` | 인증서 폴더의 `device-profile.xml`을 `/home/owner/share/tmp/sdk_tools/`에 push한 뒤 재시도 |
-| `execute`가 `closed` | `sdb shell 0 was_execute TvLive0001.TvLive` ([Samsung/Tizen.Issues#120](https://github.com/Samsung/Tizen.Issues/issues/120)) |
+| `tizen install`이 원인 표시 없이 `Failed to install` | 패키지 파일 이름의 공백(`TV Live.wgt`) 때문. `deploy.sh`가 `TvLive.wgt`로 바꾼다 (이 TV에서 확인) |
+| (블로그, Tizen 3) `sdb install`이 100% 전송 후 `closed` | `sdb push`로 올린 뒤 `sdb shell 0 vd_appinstall TvLive0001.TvLive <경로>` |
+| (블로그) `install failed[118]` | 인증서 폴더의 `device-profile.xml`을 `/home/owner/share/tmp/sdk_tools/`에 push한 뒤 재시도 |
+| (블로그) `execute`가 `closed` | `sdb shell 0 was_execute TvLive0001.TvLive` ([Samsung/Tizen.Issues#120](https://github.com/Samsung/Tizen.Issues/issues/120)) |
 
 ## 참고
 
