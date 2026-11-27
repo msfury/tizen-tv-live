@@ -1,136 +1,223 @@
 # tizen-tv-live
 
-삼성 Tizen TV에서 공식 사이트가 무료로 공개하는 국내 실시간 방송 13개 채널(KBS 1TV/2TV 등)을 재생하는 개인용 웹 앱(.wgt).
-[yeppyshiba 블로그의 Tizen 3 KBS Live 글](https://blog.yeppyshiba.com/article/samsung-tizen3-kbs-live-bc250/)의 방식을 따른다.
-루팅이나 중계 서버 없이 개발자 모드와 서명된 앱만 쓰고, 영상은 TV가 KBS CDN에서 직접 받는다.
+삼성 Tizen TV에서 **공식 사이트가 무료로 공개하는 실시간 방송**을 재생하는 개인용 웹 앱(.wgt).
+[yeppyshiba 블로그의 Tizen 3 KBS Live 글](https://blog.yeppyshiba.com/article/samsung-tizen3-kbs-live-bc250/) 방식을 따른다.
+루팅 없이 개발자 모드와 서명된 앱만 쓴다.
+- 국내 13개 채널: TV가 방송사 CDN에서 직접 받는다.
+- 외국 5개 채널: Mac이 켜져 있으면 Mac 중계와 한국어 자막(개발 중), 꺼져 있으면 공식 주소로 직접 재생한다.
 
-> 개인 시청용이다. 앱 배포, 스토어 등록, 스트림 재전송은 하지 않는다 (KBS 이용약관).
+> 개인 시청용이다. 앱 배포, 스토어 등록, 스트림 재전송은 하지 않는다. Mac 중계는 집 LAN 안에서만 동작한다.
 
-## 대상 TV (2026-11-27 확인)
+## 현황 (2026-11-27)
+
+| 항목 | 상태 |
+|---|---|
+| 국내 13개 채널 | ✅ TV에서 전 채널 `PLAYING` 확인 |
+| 외국 5개 채널, Mac 꺼짐 (직접 재생) | ✅ NHK WORLD·CBS·Bloomberg·Scripps `PLAYING`. NHK PREMIUM은 Mac 필요 |
+| 외국 채널, Mac 중계 (자막 없이) | ✅ 5개 채널 중계 시작 확인 (최고 화질). TV에서는 NHK WORLD 중계 `PLAYING` 확인 |
+| 리모컨 (확인 = 목록, ▲▼·CH = 이동) | ✅ 실제 리모컨으로 확인 |
+| Google 번역 (공식 API, 서비스 계정) | ✅ ja/en → ko 호출 확인 |
+| **한국어 자막** | ❌ **아직 TV에 한 번도 나오지 않았다.** Whisper(음성인식)를 아직 돌리지 않았다 (평일 17:15 전 무거운 작업 금지). 자막 표시 코드는 가짜 환경 테스트만 통과 |
+
+## 대상 TV
 
 | 항목 | 값 |
 |---|---|
-| 모델 | KU55UT8070FXKR (Samsung 8 Series 55") |
-| 플랫폼 | **Tizen 5.5** (`sdb capability`: platform_version 5.5, armv7, profile tv, can_launch tv-samsung) |
-| IP | 192.168.0.29 (Wi-Fi) |
-| 개발자 모드 | 켜짐, `developerIP` = 개발 Mac(192.168.0.49) |
-| sdb 포트 | 26101 열림 |
-| DRM | PlayReady/Widevine 없음 (KBS 스트림은 AES-128이라 문제없음) |
+| 모델 | KU55UT8070FXKR (Samsung 8 Series 55", 2020) |
+| 플랫폼 | **Tizen 5.5**, armv7, profile tv |
+| IP | 192.168.0.29 (Wi-Fi), sdb 포트 26101 |
+| 개발자 모드 | 켜짐, Host PC = 개발 Mac 192.168.0.49 |
+| DUID | `<DUID>` (`sdb shell 0 getduid`) |
+| DRM | PlayReady/Widevine 없음 |
 
-TV 정보는 `curl http://192.168.0.29:8001/api/v2/`로 다시 확인할 수 있다.
+## 빌드·배포·테스트
 
-## 스트림 확인 결과 (2026-11-27)
+준비물:
+- Tizen Studio 6.1 CLI (`~/tizen-studio`)
+  - Samsung TV Extensions (WebAppDevelopment, Tools, Resources)
+  - Samsung Certificate Extension
+- Apple Silicon에서는 **Rosetta 2 필요** (SDK의 JDK와 `sdb`가 x86_64 전용)
 
-- API: `GET https://cfpwwwapi.kbs.co.kr/api/v1/landing/live/channel_code/{11|12}`
-  - `channel_item[]` 중 `media_type == "tv"` 항목의 `service_url`(1500Kbps HLS)을 쓴다.
-  - 응답 헤더에 CORS `Access-Control-Allow-Origin: *`가 있다.
-- m3u8: `https://1tv.gscdn.kbs.co.kr/1tv_3.m3u8?<토큰>`, `https://2tv.gscdn.kbs.co.kr/2tv_1.m3u8?<토큰>`
-  - 토큰은 쿼리 문자열로 붙는다. 만료되므로 재생할 때마다 API를 다시 부른다.
-  - `#EXT-X-KEY:METHOD=AES-128`. 키 URL은 헤더 없이 받아진다. AVPlay가 처리한다.
-- 국내 IP에서만 확인했다 (해외에서는 막힐 수 있음).
+```bash
+TV_IP=192.168.0.29 PROFILE=tv-live ./scripts/deploy.sh   # 빌드 → 서명 → 설치 → 실행
+node tests/keys.test.js && node tests/keys.test.js nokeyup   # 리모컨 키 처리 (TV 불필요)
+node tests/relay.test.js                                     # 외국 채널 분기와 자막 표시 (TV 불필요)
+```
+
+**인증서 (Samsung → TV, 프로필 `tv-live`):**
+- Author 인증서와 Distributor 인증서(Public, 위 DUID 등록)
+- 원본은 `~/SamsungCertificate/tv-live/`, 백업은 `~/Documents/tizen-cert-backup/tv-live/` (권한 700/600)
+- 암호는 `~/tizen-studio-data/profile/profiles.xml`에 저장돼 있어서, 서명할 때 묻지 않는다.
+- 인증서는 git에 넣지 않는다.
+
+**재생 확인:** TV의 dlog가 꺼져 있어서 웹 인스펙터로 본다.
+
+```bash
+sdb -s 192.168.0.29:26101 shell 0 debug TvLive0001.TvLive    # → port: NNNNN
+sdb -s 192.168.0.29:26101 forward tcp:9333 tcp:NNNNN
+curl http://127.0.0.1:9333/json                               # webSocketDebuggerUrl
+```
+
+CDP로 `webapis.avplay.getState()`나 `localStorage.getItem('keylog')`(최근 키 이벤트 80개)를 본다. 끝나면 `forward --remove`를 한다.
+
+**설치가 막힐 때:**
+
+| 증상 | 대처 |
+|---|---|
+| `tizen install`이 원인 표시 없이 실패 | 패키지 이름의 공백 때문 (`TV Live.wgt`). `deploy.sh`가 `TvLive.wgt`로 바꾼다 |
+| (블로그, Tizen 3) `sdb install`이 `closed` | `sdb push` 후 `sdb shell 0 vd_appinstall TvLive0001.TvLive <경로>` |
+| (블로그) `install failed[118]` | `device-profile.xml`을 `/home/owner/share/tmp/sdk_tools/`에 push |
+| (블로그) `execute`가 `closed` | `sdb shell 0 was_execute TvLive0001.TvLive` |
 
 ## 구조
 
 ```
 app/
-  config.xml        tv-samsung 프로필, internet + tv.inputdevice 권한, 패키지 TvLive0001
-  index.html        $WEBAPIS/webapis.js 로드, <object type="application/avplayer">
-  js/channels.js    채널 목록 {name, type: kbs|mbn|url, arg}
-  js/main.js        API 조회 → AVPlay 재생 → 오류 시 토큰 재발급 재시도
-  css/style.css     1920×1080 화면, OSD
-  icon.png          512×423 임시 아이콘
-scripts/deploy.sh   빌드 → 서명 → 설치 → 실행
+  config.xml          tv-samsung, internet + tv.inputdevice 권한, 패키지 TvLive0001
+  index.html          AVPlay object, OSD, 자막, 왼쪽 채널 목록
+  js/channels.js      채널 목록 {name, type: kbs|mbn|url|relay, arg, direct?}, RELAY 주소
+  js/main.js          주소 해석 → AVPlay 재생 → 실패 시 재시도, 리모컨, 채널 목록, 자막(SSE)
+  css/style.css
+scripts/deploy.sh     빌드 → 서명 → 설치 → 실행
+server/
+  translator.py       Google Cloud Translation (서비스 계정, 묶음 요청, 캐시, 월 글자 수 한도)
+  tvlive.py           외국 채널 중계 + Whisper 자막 + SSE (LAN 전용, 장중 차단)
+tests/                keys.test.js, relay.test.js (Node, 네트워크·소리 없음)
+keys/  models/  server/state/      ← git 제외 (자격 증명, 모델, 런타임 상태)
 ```
 
-### 동작
+## 앱 동작
 
-- 실행하면 KBS 1TV를 자동 재생한다.
-- 재생이 끊기면(AVPlay `onerror`, `onstreamcompleted`, 버퍼링 20초 정체, prepare 실패, API 실패) API를 다시 불러 **새 토큰 URL로 재시작**한다.
-  - 2초×n 간격으로 최대 5회. 재생이 정상화되면 횟수를 초기화한다.
-- 앱이 백그라운드로 가면 플레이어와 대기 중인 재시도를 정리하고, 돌아오면 다시 재생한다.
-- 리모컨 (2020년형 삼성 리모컨으로 확인):
-  - 시청 중: **확인**은 왼쪽 채널 목록, **▲▼ 방향키**와 **CH ▲/▼**는 채널 이동, **뒤로**는 종료.
-  - 목록: **▲▼**로 이동, **확인**으로 선택(같은 채널이면 재연결), **뒤로**는 닫기, 8초 동안 입력이 없으면 닫힘.
-  - **채널 목록 키(ChannelList)**가 등록되면 그 키로도 목록을 열고 닫는다.
-  - CH 버튼을 **안으로 누르는 것**은 시스템이 가로채서 TV Plus 편성표를 연다. 앱에 키가 오지 않으므로 막을 수 없다.
-  - CH를 600ms 이상 누르면 목록을 연다. `keyup`과 자동 반복 중 하나만 와도 판별한다. 실제 리모컨으로는 아직 확인하지 않았다.
-  - 진단용으로 최근 키 이벤트 80개를 localStorage `keylog`에 남긴다. 웹 인스펙터에서 읽을 수 있다.
-- `start()`마다 세션 번호를 올려서, 이전 세션의 늦게 도착한 콜백(fetch, 타이머, AVPlay 이벤트)은 무시한다.
-- 구형 엔진 호환을 위해 ES5만 쓴다.
+**재생:**
+- 실행하면 1번 KBS 1TV를 재생한다.
+- 오류, 스트림 종료, 버퍼링 20초 정체, 준비 실패, 주소 해석 실패가 나면 2초×n 간격으로 최대 5회 다시 시도한다.
+- 토큰형 채널(KBS, MBN)은 시도할 때마다 새 토큰을 받는다.
 
-## 진행 상황 (2026-11-27)
+**외국 채널(`relay`):**
+1. Mac(`/api/status`)이 2초 안에 응답하면 Mac 중계(`/api/start`)로 재생하고, 한국어 자막(SSE)을 연결한다. 화면에 "· 한국어 자막"이 표시된다.
+2. Mac이 응답하지 않으면 공식 주소로 직접 재생한다. "· 자막 없음 · Mac 꺼짐"이 표시된다.
+3. Mac이 쉬는 시간(평일 장중)이거나 메모리가 부족해 503을 주면, 역시 직접 재생한다. "· 자막 없음 · Mac 쉬는 시간"이 표시된다.
+4. 직접 주소가 없는 NHK PREMIUM은 Mac 없이는 재생되지 않고 재시도 안내만 나온다.
 
-- [x] Tizen Studio 6.1 CLI를 `~/tizen-studio`에 설치
-  - Apple Silicon에서는 **Rosetta 2 필요**: SDK의 JDK와 `sdb`가 x86_64 전용이다.
-  - TV Extensions(WebAppDevelopment, Tools, Resources)와 Samsung Certificate Extension 설치
-- [x] TV 연결: `sdb connect 192.168.0.29:26101`. Tizen 5.5, armv7
-- [x] Samsung TV 인증서 프로필 `tv-live`
-  - Author와 Distributor(Public, DUID 등록)
-  - 인증서 원본은 `~/SamsungCertificate/tv-live`, 백업은 `~/Documents/tizen-cert-backup/` (700)
-- [x] 배포: `TV_IP=192.168.0.29 PROFILE=tv-live ./scripts/deploy.sh`
-- [x] TV에서 KBS 1TV 재생 확인
-  - 웹 인스펙터에서 `avplay.getState()`가 `PLAYING`이고, 재생 시간이 실시간으로 늘어난다.
-- [ ] 장시간 재생 시 토큰 만료가 실제로 어떤 이벤트로 나타나는지 확인
-- [ ] TV 재부팅 후 동작, Wi-Fi 끊김 후 복구 확인
+**리모컨 (2020년형 삼성 리모컨으로 확인):**
 
-### 재생 확인 방법
+| 상황 | 키 | 동작 |
+|---|---|---|
+| 시청 중 | 확인 / 채널목록 키 | 왼쪽 채널 목록 열기 |
+| 시청 중 | ▲ ▼ / CH▲ CH▼ (짧게) | 채널 이동 (순환) |
+| 시청 중 | 뒤로 | 앱 종료 |
+| 목록 | ▲ ▼ / CH▲ CH▼ | 선택 이동 |
+| 목록 | 확인 | 선택한 채널 재생 (같은 채널이면 재연결) |
+| 목록 | 뒤로 / 채널목록 키 / 8초 무입력 | 닫기 |
 
-TV의 dlog가 꺼져 있어서(`log_enable:disabled`) 디버그 실행과 웹 인스펙터로 본다.
+- **CH 버튼을 안으로 누르기**와 **길게 누르기**는 시스템이 가로채 삼성 TV Plus 편성표를 연다. 앱에는 키가 오지 않는다(키 기록으로 확인). 그래서 목록은 확인 키로 연다.
+- 방향키를 누르고 있으면 약 110ms마다 반복 keydown이 오고, 마지막에 keyup이 온다.
+
+## 채널 (앱 순서)
+
+**기준:**
+- 공식 사이트가 로그인, 유료, DRM, Referer/Origin 차단 없이 내주는 스트림만 쓴다.
+- 토큰이나 서명은 공식 API가 Referer 없이 CORS로 내줄 때만 쓴다.
+- 페이지 HTML에서 서명을 긁어내지 않는다. 지역 제한은 우회하지 않는다.
+
+| # | 채널 | 출처 | 비고 |
+|---|---|---|---|
+| 1·2 | KBS 1TV / 2TV | KBS live API `11`/`12` | 토큰형 AES-128 HLS |
+| 3 | KBS NEWS 24 | KBS API `81` | HD |
+| 4 | KBS WORLD | KBS API `14` | SD |
+| 5·6·7 | KBS LIFE / STORY / KIDS | KBS API `N93`/`N94`/`N96` | 공식 온에어 목록에 있음, SD |
+| 8 | KBS 독도 | KBS API `cctv01` | 480p |
+| 9 | MBN | 공식 인증 API `mbnStreamAuth_new_live.mbn` | 로그인 없이 SD 서명 URL(24시간 유효). 고화질은 로그인 필요 |
+| 10 | TV조선 | `onaircdn.tvchosun.com` | 720p |
+| 11 | OBS | `vod3.obs.co.kr:444` | 540p |
+| 12 | KTV 국민방송 | `hlive.ktv.go.kr` | 1080p |
+| 13 | 아리랑 TV | Akamai `arirang_1ch` (공식 Kollus 설정) | 최대 1080p |
+| 14 | NHK WORLD-JAPAN | `livepl.nhkworld.jp/hlslive_web.json` → `masterpl…/hls/w/live/master.m3u8` | 영어, CC 포함, 720p(최고). TV 직접 재생 가능 |
+| 15 | NHK WORLD PREMIUM | `livepl-premium.nhkworld.jp/hlslive_premium_web.json` | 일본어 + 영어 부음성, 720p. fMP4라 **TV 직접 재생 불가 → Mac 필요**. 저작권 때문에 대체 화면이 나가는 시간이 있음 |
+| 16 | CBS News 24/7 | 공식 페이지 `og:video` (`airspace-cdn.cbsivideo.com`) | 1080p, CC |
+| 17 | Bloomberg TV | 공식 플레이어의 Google DAI 이벤트 | 1080p, CC, 광고 삽입 |
+| 18 | Scripps News | 공식 Uplynk 채널 | 720p (광고 구간 1080p), AES-128, CC |
+
+**제외 / 미확인:**
+
+| 채널 | 사유 |
+|---|---|
+| KBS Drama / Joy | 공식 웹 온에어 목록에 없음 (열면 1TV로 돌아감) |
+| 국회방송 | 무료 공개지만 fMP4라 Tizen 5.5에서 재생 실패 |
+| EBS 1/2, 채널A | 서명이나 토큰이 페이지 HTML에만 있음 |
+| JTBC | `Origin: file://` 요청을 403으로 막음 |
+| YTN | Referer 없이 요청하면 빈 응답 |
+| MBC | Referer 없이 요청하면 `Not Allow` |
+| SBS | 로그인과 유료 이용권 필요 |
+| KNN, TBC (지역 민방) | 로그인 필요 |
+| TBS | 공식 TV 상시 생방송 페이지가 없음 |
+| NHK+ / TVer / ABEMA | 일본 국내 전용 (ABEMA는 접속 국가를 `KR`로 판별) |
+| NBC News NOW | DASH + Widevine DRM |
+| Fox Weather | △ 594p, CC 없음. 에셋 ID가 매주 바뀌어 주기적으로 다시 받아야 해서 보류 |
+| ABC News Live, NASA+, C-SPAN, LiveNOW, Newsmax, 그 밖의 지역 MBC·민방 | 미확인 (자동재생이 시작되지 않아 스트림을 관찰하지 못함, 또는 상시 온에어 페이지를 찾지 못함) |
+| 연합뉴스TV, Weathernews | YouTube로 볼 수 있음 (공식 라이브가 YouTube 임베드). 앱에는 넣지 않음 |
+
+## Mac 중계·자막 서비스 (`server/tvlive.py`)
+
+```
+공식 HLS ─ffmpeg(-c copy, 최고 화질)─┬─ TS HLS (최근 2개 구간 늦게 공개) ──→ TV AVPlay
+                                     └─ 16kHz PCM → 무음 단위 묶음 → whisper-server(로컬)
+                                                    → Google 번역(ko) → SSE /api/subs → TV 자막
+```
+
+- **켜는 시점:** TV가 외국 채널을 요청할 때만 켜고, 요청이 90초 없으면 ffmpeg와 Whisper를 모두 내린다. 한 번에 한 채널만 다룬다.
+- **화질:** 재인코딩 없이 복사하므로 항상 최고 화질을 쓴다. 음성이 함께 든 변형 재생목록을 우선 쓰고, NHK처럼 음성이 따로 오면 master에서 고른다. Uplynk master는 ffmpeg가 읽지 못해 직접 분석한다.
+- **싱크:** TV 재생 시각 0초 = TV가 처음 받아 간 구간의 시작점(실측). 그래서 `스트림 시각 = t0(SSE sync) + getCurrentTime()/1000`이다.
+- **주식 시스템 보호:**
+  - 평일 07:55~17:15에는 시작을 거부(503)하고, 실행 중이면 멈춘다. `TVLIVE_BLOCK_START/END`로 바꿀 수 있다.
+  - 메모리 여유(`kern.memorystatus_level`)가 30% 미만이면 시작하지 않고, 18% 미만이 되면 멈춘다.
+  - 하위 프로세스는 `taskpolicy -b` + `nice 10`으로 돌린다.
+  - 192.168.0.49에만 바인드하고, 192.168.0.0/24 밖은 거부한다. Whisper는 127.0.0.1에만 연다.
+- **중계 모드 실측 (자막 없이):**
+  - 준비 시간: NHK WORLD 13.6초, PREMIUM 31초, CBS 15초, Bloomberg 25초
+  - 부하: ffmpeg CPU 약 8%(코어 하나 기준), 메모리 약 57MB
+- **모델:** `models/ggml-large-v3-turbo-q5_0.bin` (574MB)와 `models/ggml-silero-v5.1.2.bin` (0.9MB). 공식 HF 저장소에서 받았고 SHA-256을 확인했다.
 
 ```bash
-sdb -s 192.168.0.29:26101 shell 0 debug TvLive0001.TvLive   # → port: NNNNN
-sdb -s 192.168.0.29:26101 forward tcp:9333 tcp:NNNNN
-curl http://127.0.0.1:9333/json                              # webSocketDebuggerUrl
+python3 server/tvlive.py                     # 기본 (장중 차단, 자막 켜짐)
+TVLIVE_ASR=0 python3 server/tvlive.py        # 중계만 (시험용, Whisper 안 씀)
+curl http://192.168.0.49:8765/api/status     # 상태, 번역 사용량, 지연 통계
 ```
 
-그다음 Chrome에서 `devtoolsFrontendUrl`을 열거나 CDP로 `webapis.avplay.getState()`를 평가한다.
+**남은 일:**
+1. 17:15 이후 Whisper를 켜고 NHK WORLD 한 채널로 첫 실전 테스트를 한다. 자막이 TV에 실제로 나오는지, 지연·CPU·메모리를 측정한다.
+2. 결과가 괜찮으면 launchd 에이전트로 상시 실행한다(승인 후). 그래야 "Mac이 켜져 있으면 자막"이 된다.
 
-### 설치가 막힐 때
+## Google Cloud Translation
 
-| 증상 | 대처 |
-|---|---|
-| `tizen install`이 원인 표시 없이 `Failed to install` | 패키지 파일 이름의 공백(`TV Live.wgt`) 때문. `deploy.sh`가 `TvLive.wgt`로 바꾼다 (이 TV에서 확인) |
-| (블로그, Tizen 3) `sdb install`이 100% 전송 후 `closed` | `sdb push`로 올린 뒤 `sdb shell 0 vd_appinstall TvLive0001.TvLive <경로>` |
-| (블로그) `install failed[118]` | 인증서 폴더의 `device-profile.xml`을 `/home/owner/share/tmp/sdk_tools/`에 push한 뒤 재시도 |
-| (블로그) `execute`가 `closed` | `sdb shell 0 was_execute TvLive0001.TvLive` ([Samsung/Tizen.Issues#120](https://github.com/Samsung/Tizen.Issues/issues/120)) |
+번역은 **공식 API**(Basic v2, NMT)만 쓴다. 비공식 무료 엔드포인트는 쓰지 않는다.
 
-## 채널 조사 (2026-11-27)
+**가격** (공식 페이지에서 확인): 매달 50만 자 무료(월 $10 크레딧), 그 이상은 100만 자당 $20. 공백과 빈 요청도 과금된다.
+- 예상: 일본어 시간당 약 2만 자 → 월 약 25시간 무료. 영어 시간당 약 5만 자 → 월 약 10시간 무료.
+- 서비스는 월 45만 자에서 번역을 멈춘다. 사용량은 `server/state/translate-usage.json`에 기록된다.
 
-**기준:** 공식 사이트가 로그인, 유료, DRM, Referer/Origin 차단 없이 내주는 스트림만 쓴다. 서명이나 토큰은 공식 API가 Referer 없이 CORS로 내줄 때만 쓴다(KBS·MBN 방식). 페이지 HTML에서 서명을 긁어내는 방식은 쓰지 않는다.
+**설정 (완료됨: 프로젝트 `<프로젝트>`):**
+1. 프로젝트를 만들고 결제 계정을 연결한다.
+2. **Cloud Translation API**를 사용 설정한다. (Cloud Trace API와 헷갈리지 말 것.)
+3. 서비스 계정에 **Cloud Translation API 사용자** 역할을 주고 JSON 키를 받는다.
+4. 키 파일을 **`keys/*.json`**에 둔다. `keys/`는 git 제외이고 권한은 700/600이다.
+5. (권장) 번역 API 할당량에서 하루 글자 수 한도를 건다.
 
-**확인 방법:** Referer와 쿠키 없이 요청하고 `Origin: file://`를 붙여 CORS를 본다. 앱에 넣은 채널은 TV에서 AVPlay가 `PLAYING`이고 재생 시간이 늘어나는 것까지 확인했다.
+확인: `python3 server/translator.py "テスト"` → 한국어 결과와 이번 달 사용량이 나온다.
 
-| 채널 | 출처 | 앱 | 사유 |
-|---|---|---|---|
-| KBS 1TV / 2TV | KBS live API `11`/`12` | **추가** | 토큰 붙은 m3u8 (AES-128 HLS), 실행마다 재발급 |
-| KBS NEWS 24 | KBS API `81` | **추가** | 위와 같음 (HD) |
-| KBS WORLD | KBS API `14` | **추가** | 위와 같음 (SD) |
-| KBS LIFE / STORY / KIDS | KBS API `N93`/`N94`/`N96` | **추가** | 공식 온에어 목록에 있음. SD |
-| KBS 독도 | KBS API `cctv01` | **추가** | 480p |
-| KBS Drama / Joy | KBS API `N91`/`N92` | 제외 | API는 주소를 주지만 공식 웹 온에어 목록에 없고, 해당 주소로 열면 1TV로 돌아간다. 공식 무료 제공이 아님 |
-| MBN | `mbnStreamAuth_new_live.mbn` | **추가** | 공식 인증 API가 로그인 없이 SD(600k, 480p) 서명 URL을 준다 (24시간 유효, CORS `*`). 고화질은 로그인 필요 |
-| TV조선 | `onaircdn.tvchosun.com` | **추가** | 토큰 없는 720p, CORS `*` |
-| OBS | `vod3.obs.co.kr:444` | **추가** | 토큰 없는 540p, CORS `*` |
-| KTV 국민방송 | `hlive.ktv.go.kr` | **추가** | 토큰 없는 1080p, CORS `*` |
-| 아리랑 TV | Akamai `arirang_1ch` (공식 Kollus 플레이어 설정에 있는 주소) | **추가** | 토큰 없음, 360p~1080p, CORS `*` |
-| 국회방송 | `m.webcast.go.kr/live/natv_*p` | 제외 | 스트림은 공개돼 있지만 fMP4 HLS(`EXT-X-MAP`, `.m4s`)라 이 TV(Tizen 5.5)의 AVPlay와 HTML5 video 모두 재생 실패 |
-| EBS 1/2 | `liveotu.ebs.co.kr` | 제외 | CloudFront 서명이 페이지 HTML에만 있다. 서명 없이 요청하면 403 (HTML 스크래핑 필요) |
-| 채널A | `channelaid3.ichannela.com` | 제외 | 토큰이 페이지 HTML에만 있다 (HTML 스크래핑 필요) |
-| JTBC | `api.jtbc.co.kr/v1/onair` | 제외 | `Origin: file://`로 요청하면 403 (출처 차단). 서명 URL |
-| YTN | `ytn.co.kr/_comm/vod_frame_n2_hls.php` | 제외 | Referer 없이 요청하면 빈 응답 (외부 플레이어 차단) |
-| MBC | `mediaapi.imbc.com` | 제외 | Referer 없이 요청하면 `Not Allow`. 서명 플레이어, 미리보기 SD |
-| SBS | `apis.sbs.co.kr/play-api` | 제외 | `required_login=Y`, `required_payment=Y` (유료) |
-| KNN (부산경남) | `knn.co.kr/onair` | 제외 | 로그인 후 시청 |
-| TBC (대구) | `tbc.co.kr/onair` | 제외 | 로그인 페이지로 리디렉트 |
-| TBS | `tbs.seoul.kr` | 제외 | 공식 사이트에 TV 상시 생방송 페이지가 없음 |
-| 그 밖의 지역 MBC·민방 (G1, TJB 등) | - | 미확인 | 상시 온에어 페이지를 찾지 못함 |
+## 알려진 한계
 
-**YouTube로 볼 수 있음** (AVPlay에 넣지 않음. YouTube API/약관 문제):
-- 연합뉴스TV: 공식 `/live` 페이지가 YouTube 임베드다.
-- YTN, 각 방송사 뉴스 채널 등: 공식 YouTube 채널에서 상시 또는 수시로 라이브를 한다 (개별 미확인).
+- **한국어 자막은 아직 동작을 확인하지 못했다.** 위 "남은 일" 참고.
+- **토큰 만료 재연결은 실측하지 않았다:** 장시간 시청 중 KBS/MBN 토큰이 만료될 때 어떤 이벤트가 오는지 아직 모른다. 재시도 로직은 있다.
+- **TV 재부팅, Wi-Fi 끊김 후 복구는 확인하지 않았다.**
+- **fMP4 채널:** 국회방송과 NHK PREMIUM은 TV가 직접 재생하지 못한다. NHK PREMIUM은 Mac 중계(TS 변환)로만 볼 수 있다.
+- **CH 버튼:** 안으로 누르거나 길게 누르면 시스템이 가로챈다.
+- **외국 채널 자막은 Mac이 켜져 있고 쉬는 시간이 아닐 때만** 나온다. 그 외에는 자막 없이 직접 재생한다.
+- **Mac 주소가 바뀌면** `app/js/channels.js`의 `RELAY`를 고치고 다시 배포해야 한다.
 
 ## 참고
 
 - [TV 기기 연결](https://developer.samsung.com/smarttv/develop/getting-started/using-sdk/tv-device.html)
-- [AVPlay 사용법](https://developer.samsung.com/smarttv/develop/guides/multimedia/media-playback/using-avplay.html)
+- [AVPlay](https://developer.samsung.com/smarttv/develop/guides/multimedia/media-playback/using-avplay.html)
 - [인증서 만들기](https://developer.samsung.com/smarttv/develop/getting-started/setting-up-sdk/creating-certificates.html)
+- [Cloud Translation 가격](https://cloud.google.com/translate/pricing)
