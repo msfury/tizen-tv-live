@@ -1,7 +1,8 @@
 /*
- * 실행 → KBS live API에서 토큰 붙은 m3u8 조회 → AVPlay 재생.
+ * 채널 주소 해석(channels.js의 type별) → AVPlay 재생.
  * 오류·스트림 종료·버퍼링 정체는 모두 토큰 만료 가능성으로 보고,
- * API를 다시 불러 새 URL로 재시작한다 (백오프, 최대 MAX_RETRIES회).
+ * 주소를 다시 받아 재시작한다 (백오프, 최대 MAX_RETRIES회).
+ * 채널 키 짧게 = 이동, 길게 = 왼쪽 채널 목록.
  * 구형 웹 엔진 호환을 위해 ES5만 사용.
  */
 (function () {
@@ -11,8 +12,10 @@
     var RETRY_BASE_MS = 2000;
     var STALL_TIMEOUT_MS = 20000;
     var FETCH_TIMEOUT_MS = 10000;
-    var KEY_ENTER = 13;
-    var KEY_BACK = 10009;
+    var LONG_PRESS_MS = 600;     // 채널 키를 이만큼 누르고 있으면 목록
+    var REPEAT_GAP_MS = 700;     // 이 간격 안의 같은 키 keydown은 자동 반복으로 본다
+    var LIST_IDLE_MS = 8000;     // 목록에서 입력이 없으면 닫는다
+    var KEY = { ENTER: 13, BACK: 10009, UP: 38, DOWN: 40 };
 
     var avplay = webapis.avplay;
     var osdEl = document.getElementById('osd');
@@ -141,8 +144,12 @@
         start();
     }
 
+    function wrap(i) {
+        return (i + CHANNELS.length) % CHANNELS.length;
+    }
+
     function tune(delta) {
-        state.index = (state.index + delta + CHANNELS.length) % CHANNELS.length;
+        state.index = wrap(state.index + delta);
         restart();
     }
 
@@ -151,25 +158,136 @@
         tizen.application.getCurrentApplication().exit();
     }
 
-    function bindKeys() {
-        var registrable = {
-            ChannelUp: function () { tune(1); },
-            ChannelDown: function () { tune(-1); }
-        };
-        var byCode = {};
-        byCode[KEY_ENTER] = restart;
-        byCode[KEY_BACK] = exit;
+    // ── 채널 목록 패널 (왼쪽) ──────────────────────────────────────────
 
-        tizen.tvinputdevice.registerKeyBatch(Object.keys(registrable));
-        Object.keys(registrable).forEach(function (name) {
-            byCode[tizen.tvinputdevice.getKey(name).code] = registrable[name];
+    var panelEl = document.getElementById('channel-panel');
+    var listEl = document.getElementById('channel-list');
+    var list = { open: false, sel: 0, idleTimer: null };
+
+    function buildList() {
+        CHANNELS.forEach(function (ch, i) {
+            var li = document.createElement('li');
+            var no = document.createElement('span');
+            no.className = 'no';
+            no.textContent = i + 1;
+            li.appendChild(no);
+            li.appendChild(document.createTextNode(ch.name));
+            listEl.appendChild(li);
         });
+    }
+
+    function renderList() {
+        Array.prototype.forEach.call(listEl.children, function (li, i) {
+            li.className = (i === list.sel ? 'selected ' : '') + (i === state.index ? 'current' : '');
+        });
+        clearTimeout(list.idleTimer);
+        list.idleTimer = setTimeout(closeList, LIST_IDLE_MS);
+    }
+
+    function openList() {
+        list.open = true;
+        list.sel = state.index;
+        panelEl.className = 'open';
+        renderList();
+    }
+
+    function closeList() {
+        list.open = false;
+        clearTimeout(list.idleTimer);
+        panelEl.className = '';
+    }
+
+    function moveList(delta) {
+        list.sel = wrap(list.sel + delta);
+        renderList();
+    }
+
+    function chooseList() {
+        var changed = list.sel !== state.index;
+        state.index = list.sel;
+        closeList();
+        if (changed) { restart(); }
+    }
+
+    // ── 채널 키: 짧게 = 채널 이동, 길게 = 목록 ─────────────────────────
+    // TV에 따라 keyup이나 자동 반복 keydown 중 하나가 오지 않을 수 있어
+    // 둘 중 하나만 와도 판별되게 한다.
+
+    var press = null;       // 누르고 있는 채널 키 {delta, repeats, long, last, timer}
+    var keyupSeen = false;  // 이 TV가 채널 키 keyup을 주는지 (한 번 오면 true)
+
+    function endPress() {
+        if (press) { clearTimeout(press.timer); }
+        press = null;
+    }
+
+    function resolvePress() {
+        // 아직 누르고 있음 = 자동 반복이 왔거나, keyup을 주는 TV인데 아직 안 왔음
+        if (press.repeats > 0 || keyupSeen) {
+            press.long = true;
+            openList();
+        } else {
+            var delta = press.delta;
+            endPress();
+            tune(delta);
+        }
+    }
+
+    function channelKeyDown(delta) {
+        var now = Date.now();
+        if (press && now - press.last < REPEAT_GAP_MS) {   // 자동 반복
+            press.last = now;
+            press.repeats++;
+            return;
+        }
+        endPress();
+        if (list.open) {
+            moveList(delta);
+            return;
+        }
+        press = { delta: delta, repeats: 0, long: false, last: now,
+                  timer: setTimeout(resolvePress, LONG_PRESS_MS) };
+    }
+
+    function channelKeyUp() {
+        keyupSeen = true;
+        if (!press) { return; }
+        var shortPress = !press.long;
+        var delta = press.delta;
+        endPress();
+        if (shortPress) { tune(delta); }
+    }
+
+    function bindKeys() {
+        var channelDelta = {};
+        channelDelta[tizen.tvinputdevice.getKey('ChannelUp').code] = 1;
+        channelDelta[tizen.tvinputdevice.getKey('ChannelDown').code] = -1;
+        tizen.tvinputdevice.registerKeyBatch(['ChannelUp', 'ChannelDown']);
+
+        var watchKeys = {};
+        watchKeys[KEY.ENTER] = restart;
+        watchKeys[KEY.BACK] = exit;
+
+        var listKeys = {};
+        listKeys[KEY.ENTER] = chooseList;
+        listKeys[KEY.BACK] = closeList;
+        listKeys[KEY.UP] = function () { moveList(-1); };
+        listKeys[KEY.DOWN] = function () { moveList(1); };
 
         document.addEventListener('keydown', function (e) {
-            var action = byCode[e.keyCode];
+            var delta = channelDelta[e.keyCode];
+            var action = delta
+                ? function () { channelKeyDown(delta); }
+                : (list.open ? listKeys : watchKeys)[e.keyCode];
             if (action) {
                 e.preventDefault();
                 action();
+            }
+        });
+        document.addEventListener('keyup', function (e) {
+            if (channelDelta[e.keyCode]) {
+                e.preventDefault();
+                channelKeyUp();
             }
         });
     }
@@ -177,6 +295,8 @@
     document.addEventListener('visibilitychange', function () {
         if (document.hidden) {
             state.session++; // 진행 중인 fetch/재시도 무효화
+            endPress();
+            closeList();
             stop();
         } else {
             restart();
@@ -184,6 +304,7 @@
     });
 
     window.addEventListener('load', function () {
+        buildList();
         bindKeys();
         start();
     });

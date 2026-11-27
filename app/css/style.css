@@ -30,3 +30,61 @@ html, body {
 .osd.visible {
     opacity: 1;
 }
+
+/* 채널 목록: 왼쪽에서 밀려 나오는 세로 패널 */
+#channel-panel {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 560px;
+    height: 1080px;
+    padding: 60px 0;
+    box-sizing: border-box;
+    background: linear-gradient(to right, rgba(8, 12, 24, 0.94) 80%, rgba(8, 12, 24, 0));
+    color: #fff;
+    font: 34px sans-serif;
+    transform: translateX(-100%);
+    transition: transform 0.25s ease-out;
+}
+
+#channel-panel.open {
+    transform: translateX(0);
+}
+
+#channel-panel .title {
+    padding: 0 56px 24px;
+    font-size: 30px;
+    color: rgba(255, 255, 255, 0.6);
+}
+
+#channel-list {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+#channel-list li {
+    height: 64px;
+    line-height: 64px;
+    padding: 0 56px;
+    white-space: nowrap;
+}
+
+#channel-list .no {
+    display: inline-block;
+    width: 72px;
+    color: rgba(255, 255, 255, 0.55);
+}
+
+#channel-list li.current {
+    color: #7fc4ff;
+}
+
+#channel-list li.selected {
+    background: #2a6ff0;
+    color: #fff;
+}
+
+#channel-list li.selected .no {
+    color: #fff;
+}
