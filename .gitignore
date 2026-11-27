@@ -30,3 +30,7 @@ keys/
 
 # 서비스 런타임 상태 (번역 사용량 등)
 server/state/
+
+# 음성인식 모델 파일
+models/
+__pycache__/
