@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  TV Live 중계·자막 서비스 (server/tvlive.py). 로그인하면 켜지고, 죽으면 30초 뒤 다시 켠다.
+  서비스 자체는 TV가 외국 채널을 요청할 때만 ffmpeg/Whisper를 띄운다.
+  ProcessType을 Background로 두지 않는다: 하위 Whisper까지 묶여 실시간 인식이 안 된다(실측 97초/10초).
+  설치/제거: scripts/relay-agent.sh install | uninstall
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>dev.msfury.tvlive-relay</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/python3</string>
+        <string>-I</string>
+        <string>/Users/msfury/IdeaProjects/tizen-tv-live/server/tvlive.py</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>/Users/msfury/IdeaProjects/tizen-tv-live</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>30</integer>
+    <key>StandardOutPath</key>
+    <string>/Users/msfury/Library/Logs/tvlive-relay.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/msfury/Library/Logs/tvlive-relay.log</string>
+</dict>
+</plist>

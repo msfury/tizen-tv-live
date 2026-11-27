@@ -19,10 +19,8 @@ var CHANNELS = [
     { name: 'KBS KIDS',   type: 'kbs', arg: 'N96' },
     { name: 'KBS 독도',    type: 'kbs', arg: 'cctv01' },
     { name: 'MBN',        type: 'mbn', arg: 'https://hls-live.mbn.co.kr/mbn-on-air/600k/playlist.m3u8' },
-    { name: 'TV조선',      type: 'url', arg: 'https://onaircdn.tvchosun.com/origin1/_definst_/tvchosun_s3/playlist.m3u8' },
     { name: 'OBS',        type: 'url', arg: 'https://vod3.obs.co.kr:444/live/obsstream1/tv.stream/playlist.m3u8' },
     { name: 'KTV 국민방송', type: 'url', arg: 'https://hlive.ktv.go.kr/live/klive_h.stream/playlist.m3u8' },
-    { name: '아리랑 TV',    type: 'url', arg: 'https://amdlive-ch01-ctnd-com.akamaized.net/arirang_1ch/smil:arirang_1ch.smil/playlist.m3u8' },
     { name: 'NHK WORLD-JAPAN', type: 'relay', arg: 'nhk-world',
       direct: 'https://masterpl.hls.nhkworld.jp/hls/w/live/master.m3u8' },
     { name: 'NHK WORLD PREMIUM', type: 'relay', arg: 'nhk-premium', direct: null },   // fMP4라 TV 직접 재생 불가

@@ -61,6 +61,8 @@ html, body {
     margin: 0;
     padding: 0;
     list-style: none;
+    height: 896px;          /* 14줄. 넘치면 main.js가 선택한 줄 쪽으로 넘긴다 */
+    overflow: hidden;
 }
 
 #channel-list li {
@@ -96,7 +98,8 @@ html, body {
     right: 160px;
     bottom: 80px;
     text-align: center;
-    font: bold 46px/1.35 sans-serif;
+    white-space: pre-line;      /* 직전 문장 + 현재 문장 두 줄 */
+    font: bold 42px/1.35 sans-serif;
     color: #fff;
     text-shadow: 0 0 6px #000, 0 2px 4px #000;
     opacity: 0;

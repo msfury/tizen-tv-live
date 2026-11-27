@@ -28,7 +28,8 @@
         retries: 0,
         session: 0,     // start()마다 증가. 이전 세션의 늦은 콜백을 무시하는 데 사용
         retryTimer: null,
-        stallTimer: null
+        stallTimer: null,
+        relayActive: false   // Mac 중계를 쓰는 중 (국내 채널로 넘어가면 Mac에 바로 정리를 알린다)
     };
 
     function osd(text, sticky) {
@@ -88,6 +89,7 @@
                     var res = {};
                     try { res = JSON.parse(text); } catch (e) { /* 빈 응답 */ }
                     if (code === 200 && res.playlist) {
+                        state.relayActive = true;
                         return cb(null, { url: RELAY + res.playlist, subs: RELAY + res.subs });
                     }
                     direct(code === 503 ? 'Mac 쉬는 시간' : 'Mac 중계 실패');
@@ -95,6 +97,13 @@
             });
         }
     };
+
+    // Mac 중계를 더 쓰지 않으면 바로 알려서 ffmpeg 등을 내리게 한다 (안 알려도 90초 뒤 스스로 내린다)
+    function releaseRelay() {
+        if (!state.relayActive) { return; }
+        state.relayActive = false;
+        request(RELAY + '/api/stop', 1000, function () { /* 결과 무시 */ });
+    }
 
     // ── 한국어 자막 (Mac 중계 SSE) ─────────────────────────────────────
     // 서버가 보내는 sync.t0(TV가 처음 받은 구간의 시작 시각) + AVPlay 재생 시각 = 스트림 시각
@@ -109,11 +118,21 @@
         subEl.className = '';
     }
 
+    function cueText(c) { return c.ko || c.src; }
+
+    // 짧은 문장도 읽을 시간은 보장한다: 2.5초 + 글자 수 비례, 최대 8초
+    function shownUntil(c) {
+        return Math.max(c.end, c.start + Math.min(8, 2.5 + 0.06 * cueText(c).length));
+    }
+
+    // 방송 자막처럼 직전 문장과 현재 문장을 두 줄로 보여 준다 (다음 문장이 와도 바로 지우지 않음)
     function renderSubs() {
         var t = null;
         try { t = subs.t0 === null ? null : subs.t0 + avplay.getCurrentTime() / 1000; } catch (e) { /* 재생 전 */ }
-        var cue = t === null ? null : subs.cues.filter(function (c) { return c.start <= t && t < c.end; }).pop();
-        var text = cue ? (cue.ko || cue.src) : '';
+        var lines = t === null ? [] : subs.cues
+            .filter(function (c) { return c.start <= t && t < shownUntil(c); })
+            .slice(-2).map(cueText);
+        var text = lines.join('\n');
         if (subEl.textContent !== text) { subEl.textContent = text; }
         subEl.className = text ? 'visible' : '';
     }
@@ -126,6 +145,12 @@
             var ev = JSON.parse(e.data);
             if (ev.type === 'sync') { own.t0 = ev.t0; }
             if (ev.type === 'cue') { own.cues = own.cues.concat([ev]).slice(-30); }
+        };
+        // Mac 서비스가 재시작되는 동안 404를 받으면 EventSource는 다시 붙지 않는다 → 직접 다시 연결
+        own.source.onerror = function () {
+            if (own.source.readyState === 2 && subs === own) {
+                setTimeout(function () { if (subs === own) { startSubs(url); } }, 3000);
+            }
         };
         own.timer = setInterval(renderSubs, 250);
     }
@@ -145,6 +170,7 @@
     function start() {
         var session = ++state.session;
         var channel = CHANNELS[state.index];
+        if (channel.type !== 'relay') { releaseRelay(); }
         var label = (state.index + 1) + '  ' + channel.name;
         var current = function () { return session === state.session; };
 
@@ -214,6 +240,7 @@
 
     function exit() {
         stop();
+        releaseRelay();
         tizen.application.getCurrentApplication().exit();
     }
 
@@ -235,10 +262,19 @@
         });
     }
 
+    // 선택한 줄이 보이도록(가능하면 가운데) 목록을 넘긴다. 목록 높이는 CSS에서 고정.
+    function scrollToSelected() {
+        var row = listEl.children[0].offsetHeight;
+        var visible = listEl.clientHeight;
+        var target = list.sel * row - (visible - row) / 2;
+        listEl.scrollTop = Math.max(0, Math.min(target, listEl.scrollHeight - visible));
+    }
+
     function renderList() {
         Array.prototype.forEach.call(listEl.children, function (li, i) {
             li.className = (i === list.sel ? 'selected ' : '') + (i === state.index ? 'current' : '');
         });
+        scrollToSelected();
         clearTimeout(list.idleTimer);
         list.idleTimer = setTimeout(closeList, LIST_IDLE_MS);
     }
@@ -397,6 +433,7 @@
     document.addEventListener('visibilitychange', function () {
         if (document.hidden) {
             state.session++; // 진행 중인 fetch/재시도 무효화
+            releaseRelay();
             endPress();
             closeList();
             stop();

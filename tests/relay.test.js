@@ -7,14 +7,14 @@ const check = (name, ok, info) => { failed += ok ? 0 : 1; console.log((ok ? 'PAS
 const wait = ms => new Promise(r => setTimeout(r, ms));
 
 function boot(mac) {   // mac: 'off' | 'blocked' | 'on'
-  const opened = [], sources = [];
+  const opened = [], sources = [], sent = [];
   function el() { return { className: '', textContent: '', children: [], appendChild(c) { this.children.push(c); return c; } }; }
   const els = { osd: el(), subtitle: el(), 'channel-panel': el(), 'channel-list': el() };
   let listener, pos = 0;
   const avplay = { open: u => opened.push(u), setDisplayRect() {}, setListener(l) { listener = l; },
     prepareAsync: ok => setTimeout(ok, 5), play() { setTimeout(() => listener.onbufferingcomplete(), 5); },
     getCurrentTime: () => pos, stop() {}, close() {} };
-  class XHR { open(m, u) { this.u = u; } send() { setTimeout(() => {
+  class XHR { open(m, u) { this.u = u; } send() { sent.push(this.u); setTimeout(() => {
     if (this.u.startsWith('http://192.168.0.49')) {
       if (mac === 'off') return this.ontimeout();
       if (this.u.includes('/api/status')) { this.status = 200; this.responseText = '{}'; }
@@ -35,10 +35,13 @@ function boot(mac) {   // mac: 'off' | 'blocked' | 'on'
   win.load();
   const nhk = vm.runInContext("CHANNELS.map(function(c){return c.arg}).indexOf('nhk-world')", ctx);
   const premium = vm.runInContext("CHANNELS.map(function(c){return c.arg}).indexOf('nhk-premium')", ctx);
-  const goto = i => { handlers.keydown({ keyCode: 13, preventDefault() {} });            // 목록 열기
-    for (let k = 0; k < i; k++) handlers.keydown({ keyCode: 40, preventDefault() {} });
-    handlers.keydown({ keyCode: 13, preventDefault() {} }); };                              // 선택
-  return { opened, sources, els, nhk, premium, goto, setPos: p => { pos = p; } };
+  const count = vm.runInContext('CHANNELS.length', ctx);
+  const goto = i => {                                                                  // i번(0부터) 채널로 이동
+    const cur = (parseInt(els.osd.textContent, 10) || 1) - 1;
+    handlers.keydown({ keyCode: 13, preventDefault() {} });                            // 목록 열기
+    for (let k = 0; k < (i - cur + count) % count; k++) handlers.keydown({ keyCode: 40, preventDefault() {} });
+    handlers.keydown({ keyCode: 13, preventDefault() {} }); };                         // 선택
+  return { opened, sources, sent, els, nhk, premium, goto, setPos: p => { pos = p; } };
 }
 
 (async () => {
@@ -57,9 +60,13 @@ function boot(mac) {   // mac: 'off' | 'blocked' | 'on'
   check('재생 3초(스트림 103초) → 자막 없음', t.els.subtitle.textContent === '', JSON.stringify(t.els.subtitle.textContent));
   t.setPos(5000); await wait(300);
   check('재생 5초(스트림 105초) → 한국어 자막 표시', t.els.subtitle.textContent === '안녕하세요.' && t.els.subtitle.className === 'visible', t.els.subtitle.textContent);
-  t.setPos(9000); await wait(300);
-  check('재생 9초(스트림 109초) → 자막 사라짐', t.els.subtitle.textContent === '', JSON.stringify(t.els.subtitle.textContent));
+  es.onmessage({ data: JSON.stringify({ type: 'cue', start: 106, end: 107, src: 'Next.', ko: '다음.' }) });
+  t.setPos(6500); await wait(300);
+  check('다음 문장이 와도 직전 문장과 두 줄로 표시', t.els.subtitle.textContent === '안녕하세요.\n다음.', JSON.stringify(t.els.subtitle.textContent));
+  t.setPos(20000); await wait(300);
+  check('재생 20초(스트림 120초) → 자막 사라짐', t.els.subtitle.textContent === '', JSON.stringify(t.els.subtitle.textContent));
   t.goto(0); await wait(100);
   check('국내 채널로 바꾸면 자막 연결 닫힘', es.closed === true, String(es.closed));
+  check('국내 채널로 바꾸면 Mac에 /api/stop 알림', t.sent.some(u => /\/api\/stop$/.test(u)), t.sent.filter(u => /192\.168/.test(u)).join(' '));
   process.exit(failed ? 1 : 0);
 })();
