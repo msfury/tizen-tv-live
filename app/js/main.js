@@ -202,11 +202,11 @@
         renderList();
     }
 
+    // 같은 채널을 고르면 재연결 (확인 키가 목록 열기로 바뀌어서 재연결은 여기서 한다)
     function chooseList() {
-        var changed = list.sel !== state.index;
         state.index = list.sel;
         closeList();
-        if (changed) { restart(); }
+        restart();
     }
 
     // ── 채널 키: 짧게 = 채널 이동, 길게 = 목록 ─────────────────────────
@@ -258,23 +258,65 @@
         if (shortPress) { tune(delta); }
     }
 
-    function bindKeys() {
-        var channelDelta = {};
-        channelDelta[tizen.tvinputdevice.getKey('ChannelUp').code] = 1;
-        channelDelta[tizen.tvinputdevice.getKey('ChannelDown').code] = -1;
-        tizen.tvinputdevice.registerKeyBatch(['ChannelUp', 'ChannelDown']);
+    // 지원되는 키만 하나씩 등록하고 {이름: keyCode}를 돌려준다 (없는 키는 건너뜀).
+    function registerKeys(names) {
+        var supported = {};
+        tizen.tvinputdevice.getSupportedKeys().forEach(function (k) { supported[k.name] = k.code; });
+        var codes = {};
+        names.forEach(function (name) {
+            if (!(name in supported)) { return; }
+            try {
+                tizen.tvinputdevice.registerKey(name);
+                codes[name] = supported[name];
+            } catch (e) { /* 시스템이 가로채는 키 */ }
+        });
+        return codes;
+    }
 
+    // 실제 리모컨 키 이벤트 진단용 최근 기록. 시스템이 앱을 닫아도 남도록 localStorage에 둔다.
+    var KEYLOG_KEY = 'keylog';
+    var keylog = (function () {
+        try { return JSON.parse(localStorage.getItem(KEYLOG_KEY)) || []; } catch (e) { return []; }
+    }());
+    keylog.push('launch@' + new Date().toISOString().slice(11, 19));
+    window.__keylog = keylog;
+    function logKey(e) {
+        keylog.push(e.type + ':' + e.keyCode + '@' + new Date().toISOString().slice(11, 23));
+        if (keylog.length > 80) { keylog.shift(); }
+        try { localStorage.setItem(KEYLOG_KEY, JSON.stringify(keylog)); } catch (err) { /* 저장 실패는 무시 */ }
+    }
+    window.addEventListener('pagehide', function () { logKey({ type: 'pagehide', keyCode: 0 }); });
+    document.addEventListener('visibilitychange', function () { logKey({ type: document.hidden ? 'hidden' : 'visible', keyCode: 0 }); });
+
+    function bindKeys() {
+        var codes = registerKeys(['ChannelUp', 'ChannelDown', 'ChannelList']);
+        window.__registeredKeys = codes;
+
+        var channelDelta = {};
+        channelDelta[codes.ChannelUp] = 1;
+        channelDelta[codes.ChannelDown] = -1;
+
+        // 시청 중: 확인/채널목록 = 목록 열기, ▲▼ = 채널 이동, 뒤로 = 종료
         var watchKeys = {};
-        watchKeys[KEY.ENTER] = restart;
+        watchKeys[KEY.ENTER] = openList;
+        watchKeys[KEY.UP] = function () { tune(1); };
+        watchKeys[KEY.DOWN] = function () { tune(-1); };
         watchKeys[KEY.BACK] = exit;
 
+        // 목록: ▲▼ 이동, 확인 = 선택(같은 채널이면 재연결), 뒤로/채널목록 = 닫기
         var listKeys = {};
         listKeys[KEY.ENTER] = chooseList;
         listKeys[KEY.BACK] = closeList;
         listKeys[KEY.UP] = function () { moveList(-1); };
         listKeys[KEY.DOWN] = function () { moveList(1); };
 
+        if (codes.ChannelList) {
+            watchKeys[codes.ChannelList] = openList;
+            listKeys[codes.ChannelList] = closeList;
+        }
+
         document.addEventListener('keydown', function (e) {
+            logKey(e);
             var delta = channelDelta[e.keyCode];
             var action = delta
                 ? function () { channelKeyDown(delta); }
@@ -285,6 +327,7 @@
             }
         });
         document.addEventListener('keyup', function (e) {
+            logKey(e);
             if (channelDelta[e.keyCode]) {
                 e.preventDefault();
                 channelKeyUp();
