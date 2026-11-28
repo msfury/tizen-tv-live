@@ -9,10 +9,15 @@
 //     → 1920×1080 투명 PNG. 모든 줄 자리(fill)를 배경색으로 지운 뒤, 번역문을 줄 자리 너비 비율대로 빠짐없이 나눠
 //        원문 대문자 높이·글자색·굵기로 그 띠 가운데에 그린다 (넘치면 옆으로 좁히고, 그래도 넘치면 줄임).
 //     blocks.json = [{"slots": [{"x","y","w","h","bg","fill":[x,y,w,h]}], "fg": [r,g,b], "dens": 0~1, "ko": "..."}]
+//   burnkit translate <en|ja>
+//     → 상주: 표준입력 한 줄 = 문장 JSON 배열, 표준출력 한 줄 = 한국어 번역 JSON 배열.
+//        macOS 내장 번역(기기 안, 무료·무제한). 언어팩이 없으면 종료 코드 3
+//        (시스템 설정 → 일반 → 언어 및 지역 → 번역 언어).
 // 빌드: scripts/build-ocr.sh
 import AppKit
 import CoreText
 import Foundation
+import Translation
 import Vision
 import simd
 
@@ -214,9 +219,31 @@ func overlay(_ jsonPath: String, _ out: String) {
     try! rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: out))
 }
 
+func translate(_ src: String) async {
+    let source = Locale.Language(identifier: src), target = Locale.Language(identifier: "ko")
+    guard await LanguageAvailability().status(from: source, to: target) == .installed else {
+        FileHandle.standardError.write("\(src)→ko 번역 언어팩 없음\n".data(using: .utf8)!)
+        exit(3)
+    }
+    let session = TranslationSession(installedSource: source, target: target)
+    while let line = readLine() {
+        let texts = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String] ?? []
+        var out = texts.map { _ in "" }
+        let requests = texts.enumerated().map { TranslationSession.Request(sourceText: $1, clientIdentifier: String($0)) }
+        for r in (try? await session.translations(from: requests)) ?? [] {
+            if let i = Int(r.clientIdentifier ?? "") { out[i] = r.targetText }
+        }
+        print(String(data: try! JSONSerialization.data(withJSONObject: out), encoding: .utf8)!)
+        fflush(stdout)
+    }
+}
+
 let a = CommandLine.arguments
 switch a.count > 1 ? a[1] : "" {
 case "analyze": analyze(a[2], a.count > 3 ? a[3].components(separatedBy: ",") : ["en-US"])
 case "overlay": overlay(a[2], a[3])
-default: FileHandle.standardError.write("usage: burnkit analyze <img> [langs] | overlay <blocks.json> <out.png>\n".data(using: .utf8)!); exit(2)
+case "translate": await translate(a[2])
+default:
+    FileHandle.standardError.write("usage: burnkit analyze <img> [langs] | overlay <blocks.json> <out.png> | translate <en|ja>\n".data(using: .utf8)!)
+    exit(2)
 }

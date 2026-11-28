@@ -76,7 +76,6 @@ WHISPER_THREADS = env("WHISPER_THREADS", 4)
 ASR = env("ASR", 1)                           # 0 = 중계만 (Whisper/번역 안 함, 시험용)
 # 화면 속 외국어 글자를 영상 안에서 한국어로 바꾸기 (server/burnin.py, tools/burnkit)
 BURN = env("BURN", 1)
-BURN_CHARS_PER_HOUR = env("BURN_CHARS_PER_HOUR", 40000)  # 화면 글자 번역에 쓰는 시간당 글자 상한
 BURN_MAX_BACKLOG = 3                          # 번인이 이만큼 밀리면 원본 구간을 그대로 내보내 따라잡는다
 HLS_TIME = 4
 HOLD_SEGMENTS = 2         # 가장 최근 세그먼트는 TV에 늦게 공개 → 자막 만들 시간 확보
@@ -432,8 +431,7 @@ class Pipeline:
     def _burn_worker(self):
         """원본 구간을 순서대로 번인 준비하고(이 스레드), 인코딩은 BurnIn이 뒤에서 순서대로 한다."""
         (self.dir / "burn").mkdir(exist_ok=True)
-        burner = BurnIn(self.dir / "burn", self.translator, self.ch["lang"],
-                        lambda cmd: low_priority(cmd, WHISPER_QOS), BURN_CHARS_PER_HOUR)
+        burner = BurnIn(self.dir / "burn", self.ch["lang"], lambda cmd: low_priority(cmd, WHISPER_QOS), log)
         done = 0
 
         def finished(seg, result):
@@ -457,7 +455,7 @@ class Pipeline:
             else:
                 burner.submit(self.src_dir / seg[0], self.dir / seg[0], lambda r, seg=seg: finished(seg, r))
             done += 1
-        burner.encoder.shutdown(wait=False)
+        burner.close()
 
     # 음성 → 묶음 (에너지 기반, 무음에서 자름)
     def _read_audio(self):

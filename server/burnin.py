@@ -5,12 +5,14 @@ TS 구간 하나마다:
   2. 장면이 바뀌었거나, 글자 자리가 바뀌었거나, 2초가 지났을 때만 tools/burnkit analyze 로
      글자 줄·실제 글자 범위·대문자 높이·배경색·글자색을 읽는다
   3. 단색 띠 위 그래픽 글자만 골라 문단으로 묶고, 고유명사·숫자 문단은 원문 그대로 둔다
-  4. 고정 덮개: 읽은 뒤 다음 프레임에도 자리 픽셀이 그대로인 문단(전환 중이 아님)만 번역해 덮개로 만들고,
+  4. 고정 덮개: 읽은 뒤 1초 동안 자리 픽셀이 그대로인 문단(전환 중이 아님)만 맥 내장 번역으로 옮겨 덮개로 만들고,
      그 덮개는 자리 픽셀이 바뀌기 전까지 다시 읽거나 번역하지 않고 같은 그림 그대로 계속 쓴다.
      (글자 인식이 프레임마다 조금씩 흔들려도 화면은 흔들리지 않는다. 자리 글자가 바뀌면 즉시 뗀다.)
   5. 덮개 PNG(원문 자리를 배경색으로 지우고 같은 자리·색·대문자 높이로 한국어)를 원래 타임스탬프 그대로 합성해
      하드웨어 인코더(h264_videotoolbox)로 다시 인코딩한다
 원문을 지운 자리에는 반드시 번역문을 채운다 (번역하지 않는 문단은 지우지도 않는다).
+화면 글자는 양이 많아(블룸버그 시간당 약 20만 자) 구글 번역 무료 한도로는 감당이 안 되므로,
+기기 안에서 도는 macOS 내장 번역(burnkit translate, 무료·무제한)을 쓴다.
 """
 from __future__ import annotations
 
@@ -21,6 +23,7 @@ import re
 import shutil
 import subprocess
 import time
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -113,6 +116,7 @@ def group_paragraphs(lines: list[dict], everything: list[dict]) -> list[dict]:
                           "fill": fill_rect(i, x0, others)})
         fills = [s["fill"] for s in slots]
         blocks.append({"text": " ".join(_BULLET.sub("", " ".join(i["text"] for i in items)).split()),
+                       "keep": all(keep_original(i["text"]) for i in items),
                        "fg": items[0]["fg"], "dens": sorted(i["dens"] for i in items)[len(items) // 2],
                        "slots": slots,
                        "rect": (min(f[0] for f in fills), min(f[1] for f in fills),
@@ -174,18 +178,54 @@ def _area(r) -> float:
     return (r[2] - r[0]) * (r[3] - r[1])
 
 
+class LocalTranslator:
+    """macOS 내장 번역 (기기 안, 무료·무제한). 원문 언어마다 burnkit translate 를 띄워 두고 한 줄씩 묻는다.
+    언어팩이 없으면 번역하지 않는다 (덮지 않고 원래 화면을 둔다)."""
+
+    def __init__(self, wrap, log):
+        self.wrap, self.log = wrap, log
+        self.procs: dict[str, subprocess.Popen] = {}
+        self.missing: set[str] = set()
+        self.cache: OrderedDict[tuple[str, str], str] = OrderedDict()
+
+    def translate(self, lines: list[str], source: str) -> list[str]:
+        todo = sorted({l for l in lines if l and (l, source) not in self.cache})
+        if todo and source not in self.missing:
+            p = self._proc(source)
+            p.stdin.write(json.dumps(todo, ensure_ascii=False) + "\n")
+            p.stdin.flush()
+            reply = p.stdout.readline()
+            if not reply:                               # 언어팩 없음 등으로 종료
+                self.missing.add(source)
+                self.log(f"화면 글자 번역 불가 ({source}→ko): {p.stderr.read().strip()}")
+            for src, dst in zip(todo, json.loads(reply or "[]")):
+                self.cache[(src, source)] = dst
+            while len(self.cache) > 2000:
+                self.cache.popitem(last=False)
+        return [self.cache.get((l, source), "") for l in lines]
+
+    def _proc(self, source: str) -> subprocess.Popen:
+        p = self.procs.get(source)
+        if p is None or p.poll() is not None:
+            p = self.procs[source] = subprocess.Popen(self.wrap([str(BURNKIT), "translate", source]), text=True,
+                                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                                      stderr=subprocess.PIPE)
+        return p
+
+    def close(self) -> None:
+        for p in self.procs.values():
+            p.kill()
+
+
 class BurnIn:
     """채널 하나의 구간들을 차례로 번인한다. 프레임 간 상태(고정 덮개·후보·직전 읽기)를 이어 간다."""
 
-    def __init__(self, work: Path, translator, lang: str, wrap, chars_per_hour: int):
+    def __init__(self, work: Path, lang: str, wrap, log=print):
         self.work = work
-        self.translator = translator
         self.lang = lang
         self.langs = "ja-JP,en-US" if lang == "ja" else "en-US"
         self.wrap = wrap                                # 하위 프로세스 우선순위 (taskpolicy + nice)
-        self.chars_per_hour = chars_per_hour
-        self.hour_start, self.hour_chars = time.time(), 0
-        self.translated: set[str] = set()
+        self.translator = LocalTranslator(wrap, log)
         self.last_gray: bytes | None = None             # 마지막으로 글자를 읽은 프레임
         self.watch: list[tuple] = []                    # 그때 읽은 번역할 문단 자리 (자리 변화 감시용)
         self.since_read = REFRESH_S                     # 마지막으로 글자를 읽은 뒤 지난 시간 (초)
@@ -307,7 +347,8 @@ class BurnIn:
             items = read()
         if items is None:
             return
-        blocks = [b for b in group_paragraphs([l for l in items if eligible(l)], items) if not keep_original(b["text"])]
+        blocks = [b for b in group_paragraphs([l for l in items if eligible(l)], items)
+                  if not (b["keep"] or keep_original(b["text"]))]   # 줄마다 이름표면 합쳐도 그대로 (직함 + 회사명)
         self.watch = [b["rect"] for b in blocks]
         for b in blocks:
             if any(_overlap(b["rect"], c["rect"]) > 0 for c in self.candidates):
@@ -320,7 +361,6 @@ class BurnIn:
 
     def _adopt(self, ready: list[dict]) -> None:
         """후보 문단을 번역해 고정 덮개로 만든다 (넓어진 문단이면 겹치던 덮개를 대신한다)."""
-        ready = self._within_budget(ready)
         kos = self.translator.translate([c["text"] for c in ready], source=self.lang) if ready else []
         for c, ko in zip(ready, kos):
             if not ko or ko == c["text"]:
@@ -341,13 +381,7 @@ class BurnIn:
         self.drawn = (key, png)
         return png
 
-    def _within_budget(self, blocks: list[dict]) -> list[dict]:
-        """화면 글자 번역 글자 수 한도: 넘으면 이미 번역한 문단만 덮는다 (캐시라 추가 비용 없음)."""
-        if time.time() - self.hour_start > 3600:
-            self.hour_start, self.hour_chars = time.time(), 0
-        fresh = sum(len(b["text"]) for b in blocks if b["text"] not in self.translated)
-        if self.hour_chars + fresh > self.chars_per_hour:
-            return [b for b in blocks if b["text"] in self.translated]
-        self.hour_chars += fresh
-        self.translated.update(b["text"] for b in blocks)
-        return blocks
+    def close(self) -> None:
+        self.pool.shutdown(wait=False)
+        self.encoder.shutdown(wait=False)
+        self.translator.close()
