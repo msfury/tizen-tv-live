@@ -39,6 +39,15 @@ STABLE_S = 1.0                                  # 읽은 뒤 이만큼 그대로
 SOLID_MIN = 0.75                                # 2색(배경·글자색) 픽셀 비율 하한: 그래픽 글자만
 MIN_CAP_PX = 15                                 # 대문자 높이가 이보다 작은 글자(로고·사진 설명)는 건드리지 않는다
 MIN_DENS = 0.1                                  # 대문자 띠 안 글자 픽셀 비율 하한: 흐려지거나 나타나는 중인 글자는 기다린다
+LOGO_CAP_PX = 40                                # 이보다 큰 짧은 글자는 로고·프로그램 이름으로 보고 그대로 둔다
+LOGO_DENS = 0.25                                # 소문자·기호로 시작하는 짧은 이름이 이보다 가늘면 로고 (the circuit)
+# 영상 속 글자(간판·현수막)는 덮지 않는다: 계속 움직이는 칸 위의 글자는 영상의 일부다.
+# 그래픽이 한 번 바뀌는 것(페이지 넘김)은 금방 잊고, 여러 프레임 이어서 바뀌는 칸만 영상으로 본다.
+MOTION_STEP = 4                                 # 비교용 프레임에서 4픽셀마다 한 점 = 원래 화면 16×16 칸
+MOTION_DIFF = 20                                # 한 점 밝기 차가 이 이상이면 그 칸이 바뀐 것
+MOTION_DECAY = 0.7                              # 프레임(0.5초)마다 활동량이 줄어드는 비율
+MOTION_BUSY = 1.5                               # 활동량이 이 이상이면 움직이는 칸 (연달아 두 번쯤 바뀜)
+MOTION_SHARE = 0.2                              # 글자 자리의 이 비율 이상이 움직이는 칸이면 영상 속 글자
 
 # 화면 글자 중 번역하지 않고 그대로 둘 것: 숫자·시세, 대문자 이름표(NIKKEI, KOSPI, DOW FUT), 인명·회사명·직함
 _FUNCTION_WORDS = {"a", "an", "the", "to", "of", "in", "on", "for", "and", "or", "is", "are", "was", "were", "be",
@@ -76,6 +85,15 @@ def eligible(line: dict) -> bool:
     cap = _cap(line)
     return (line["conf"] >= 0.5 and line["solid"] >= SOLID_MIN and cap >= MIN_CAP_PX
             and cap >= 0.45 * line["h"] and line["dens"] >= MIN_DENS)
+
+
+def looks_like_logo(text: str, cap: float, dens: float) -> bool:
+    """로고·프로그램 이름: 아주 큰 짧은 글자, 또는 소문자·기호로 시작하는 가는 서체의 짧은 이름
+    (the circuit, & David Rubenstein show). 고유명사라 번역하지 않는다."""
+    t = text.strip()
+    if len(re.findall(r"[A-Za-z]+", t)) > 5:
+        return False
+    return cap >= LOGO_CAP_PX or (not (t[:1].isupper() or t[:1].isdigit()) and dens < LOGO_DENS)
 
 
 def _dist(a, b) -> float:
@@ -117,9 +135,11 @@ def group_paragraphs(lines: list[dict], everything: list[dict]) -> list[dict]:
             slots.append({"x": x0, "y": i["cap"][0], "w": i["ink"][2] - x0, "h": _cap(i), "bg": i["bg"],
                           "fill": fill_rect(i, cut, others)})
         fills = [s["fill"] for s in slots]
-        blocks.append({"text": " ".join(_BULLET.sub("", " ".join(i["text"] for i in items)).split()),
-                       "keep": all(keep_original(i["text"]) for i in items),
-                       "fg": items[0]["fg"], "dens": sorted(i["dens"] for i in items)[len(items) // 2],
+        text = " ".join(_BULLET.sub("", " ".join(i["text"] for i in items)).split())
+        dens = sorted(i["dens"] for i in items)[len(items) // 2]
+        blocks.append({"text": text, "fg": items[0]["fg"], "dens": dens,
+                       # 줄마다 이름표면 합쳐도 그대로 (직함 + 회사명), 로고도 그대로
+                       "keep": all(keep_original(i["text"]) for i in items) or looks_like_logo(text, cap, dens),
                        "slots": slots, "areas": [(f[0], f[1], f[0] + f[2], f[1] + f[3]) for f in fills],
                        "rect": (min(f[0] for f in fills), min(f[1] for f in fills),
                                 max(f[0] + f[2] for f in fills), max(f[1] + f[3] for f in fills))})
@@ -253,6 +273,8 @@ class BurnIn:
         self.candidates: list[dict] = []                # 읽었지만 아직 덮지 않은 문단 (STABLE_S 동안 그대로면 덮개로)
         self.ids = itertools.count()
         self.drawn: tuple[tuple[int, ...], Path] | None = None
+        self.prev_small: bytes | None = None            # 직전 프레임 (움직임 칸 비교용)
+        self.activity = [0.0] * ((GRAY[0] // MOTION_STEP) * -(-GRAY[1] // MOTION_STEP))   # 칸마다 최근 움직임
         self.n = 0
         self.pool = ThreadPoolExecutor(max_workers=3)       # 프레임 글자 읽기
         self.encoder = ThreadPoolExecutor(max_workers=1)    # 합성·인코딩 (구간 순서 유지, 다음 구간 준비와 겹침)
@@ -354,7 +376,9 @@ class BurnIn:
         - 자리 픽셀이 바뀐 덮개는 바로 뗀다
         - STABLE_S 동안 그대로인 후보는 번역해 덮개로 만든다 (나타나는 중·초 단위로 바뀌는 글자는 덮지 않는다)
         - 글자를 읽은 프레임이면 아직 덮개·후보가 없는 문단을 새 후보로 둔다.
-          덮개·후보가 바뀌어 떨어졌는데 이번 프레임을 읽지 않았으면 지금 읽는다 (새 글자를 바로 잡도록)."""
+          덮개·후보가 바뀌어 떨어졌는데 이번 프레임을 읽지 않았으면 지금 읽는다 (새 글자를 바로 잡도록).
+        - 계속 움직이는 칸 위의 문단(영상 속 간판 등)은 후보로 두지 않는다."""
+        self._update_motion(gray)
         kept = [p for p in self.patches if not _moved(gray, p)]
         steady = [c for c in self.candidates if not _moved(gray, c)]
         lost = len(kept) < len(self.patches) or len(steady) < len(self.candidates)
@@ -368,7 +392,7 @@ class BurnIn:
         if items is None:
             return
         blocks = [b for b in group_paragraphs([l for l in items if eligible(l)], items)
-                  if not (b["keep"] or keep_original(b["text"]))]   # 줄마다 이름표면 합쳐도 그대로 (직함 + 회사명)
+                  if not (b["keep"] or keep_original(b["text"]) or self._on_video(b["areas"]))]
         self.watch = [r for b in blocks for r in b["areas"]]
         for b in blocks:
             if any(_overlap(b["rect"], c["rect"]) > 0 for c in self.candidates):
@@ -378,6 +402,23 @@ class BurnIn:
                 continue                                # 이미 덮여 있다 (인식 글자가 조금 달라도 같은 자리·같은 픽셀)
             # 덮개보다 넓게 잡힌 문단(놓쳤던 줄까지 읽힘)은 덮개를 넓혀 바꾼다: 좁아지는 쪽으로는 바꾸지 않는다
             self.candidates.append(b | {"ref": _snap(gray, b["areas"]), "age": 0.0, "replaces": {p["id"] for p in hits}})
+
+    def _update_motion(self, gray: bytes) -> None:
+        gw, gh = GRAY
+        small = b"".join(gray[y * gw:(y + 1) * gw:MOTION_STEP] for y in range(0, gh, MOTION_STEP))
+        if self.prev_small is not None:
+            self.activity = [a * MOTION_DECAY + (abs(p - q) >= MOTION_DIFF)
+                             for a, p, q in zip(self.activity, small, self.prev_small)]
+        self.prev_small = small
+
+    def _on_video(self, areas) -> bool:
+        """문단 자리(1920×1080 좌표 영역들)의 칸 중 MOTION_SHARE 이상이 계속 움직이는가."""
+        cols, rows = GRAY[0] // MOTION_STEP, -(-GRAY[1] // MOTION_STEP)
+        k = GRAY[0] / 1920 / MOTION_STEP
+        cells = {min(rows - 1, max(0, r)) * cols + min(cols - 1, max(0, c))
+                 for x0, y0, x1, y1 in areas
+                 for r in range(int(y0 * k), int(y1 * k) + 1) for c in range(int(x0 * k), int(x1 * k) + 1)}
+        return sum(self.activity[i] >= MOTION_BUSY for i in cells) >= MOTION_SHARE * len(cells)
 
     def _adopt(self, ready: list[dict]) -> None:
         """후보 문단을 번역해 고정 덮개로 만든다 (넓어진 문단이면 겹치던 덮개를 대신한다)."""
