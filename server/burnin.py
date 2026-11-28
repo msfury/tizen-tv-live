@@ -111,14 +111,16 @@ def group_paragraphs(lines: list[dict], everything: list[dict]) -> list[dict]:
         cap = sorted(map(_cap, items))[len(items) // 2]
         slots = []
         for i in items:
-            x0 = i["ink"][0] + (1.15 * cap if _BULLET.match(i["text"]) else 0)   # 글머리표는 남기고 그 뒤부터
+            x0 = cut = i["ink"][0]
+            if _BULLET.match(i["text"]) and i["lead"]:  # 글머리표는 남기고, 글머리표와 첫 글자 사이부터 지운다
+                cut, x0 = sum(i["lead"]) / 2, i["lead"][1]
             slots.append({"x": x0, "y": i["cap"][0], "w": i["ink"][2] - x0, "h": _cap(i), "bg": i["bg"],
-                          "fill": fill_rect(i, x0, others)})
+                          "fill": fill_rect(i, cut, others)})
         fills = [s["fill"] for s in slots]
         blocks.append({"text": " ".join(_BULLET.sub("", " ".join(i["text"] for i in items)).split()),
                        "keep": all(keep_original(i["text"]) for i in items),
                        "fg": items[0]["fg"], "dens": sorted(i["dens"] for i in items)[len(items) // 2],
-                       "slots": slots,
+                       "slots": slots, "areas": [(f[0], f[1], f[0] + f[2], f[1] + f[3]) for f in fills],
                        "rect": (min(f[0] for f in fills), min(f[1] for f in fills),
                                 max(f[0] + f[2] for f in fills), max(f[1] + f[3] for f in fills))})
     return blocks
@@ -128,8 +130,8 @@ def fill_rect(line: dict, x0: float, others: list[dict]) -> list[float]:
     """지울 영역 [x, y, w, h] = 실제 글자 범위 + 여백. 다른 문단·남겨 둘 글자 앞에서 자른다."""
     _, y0, x1, y1 = line["ink"]
     top, base = line["cap"]
-    m = max(2.0, (base - top) * 0.1)
-    left, up, right, down = x0 - m, y0 - m, x1 + m, y1 + m
+    mv, mh = max(2.0, (base - top) * 0.1), max(3.0, (base - top) * 0.3)   # 좌우는 넉넉히: 획 끝 번진 픽셀까지
+    left, up, right, down = x0 - mh, y0 - mv, x1 + mh, y1 + mv
     for o in others:
         ox0, oy0, ox1, oy1 = o["ink"]
         if ox0 < right and ox1 > left:                 # 위아래 이웃
@@ -176,6 +178,16 @@ def copy_source(src: Path, out: Path) -> None:
         shutil.copyfile(src, out)
     except OSError:
         pass
+
+
+def _snap(gray: bytes, areas) -> list[list[bytes]]:
+    return [_crop(gray, r) for r in areas]
+
+
+def _moved(gray: bytes, o: dict) -> bool:
+    """문단 자리(줄마다 지우는 영역)의 픽셀이 읽을 때와 달라졌나. 문단 전체 사각형으로 보면
+    줄 옆의 다른 그래픽(카운트다운 등)이 섞여 들어가므로 줄 영역마다 본다."""
+    return any(_changed_cells(_crop(gray, r), ref) for r, ref in zip(o["areas"], o["ref"]))
 
 
 def _overlap(a, b) -> float:
@@ -235,7 +247,7 @@ class BurnIn:
         self.wrap = wrap                                # 하위 프로세스 우선순위 (taskpolicy + nice)
         self.translator = LocalTranslator(wrap, log)
         self.last_gray: bytes | None = None             # 마지막으로 글자를 읽은 프레임
-        self.watch: list[tuple] = []                    # 그때 읽은 번역할 문단 자리 (자리 변화 감시용)
+        self.watch: list[tuple] = []                    # 그때 읽은 번역할 문단의 줄 영역 (자리 변화 감시용)
         self.since_read = REFRESH_S                     # 마지막으로 글자를 읽은 뒤 지난 시간 (초)
         self.patches: list[dict] = []                   # 고정 덮개: {id, rect, ref(자리 픽셀), spec(그릴 문단)}
         self.candidates: list[dict] = []                # 읽었지만 아직 덮지 않은 문단 (STABLE_S 동안 그대로면 덮개로)
@@ -289,7 +301,7 @@ class BurnIn:
 
         # 글자를 다시 읽을 프레임만 고른다 (마지막으로 읽은 프레임과 비교: 서서히 바뀌는 것도 잡힌다)
         todo, ref = [], self.last_gray
-        regions = self.watch + [p["rect"] for p in self.patches]
+        regions = self.watch + [r for p in self.patches for r in p["areas"]]
         for i, g in enumerate(grays):
             self.since_read += STEP_S
             if ref is None or self.since_read >= REFRESH_S or self._changed(g, ref, regions):
@@ -343,8 +355,8 @@ class BurnIn:
         - STABLE_S 동안 그대로인 후보는 번역해 덮개로 만든다 (나타나는 중·초 단위로 바뀌는 글자는 덮지 않는다)
         - 글자를 읽은 프레임이면 아직 덮개·후보가 없는 문단을 새 후보로 둔다.
           덮개·후보가 바뀌어 떨어졌는데 이번 프레임을 읽지 않았으면 지금 읽는다 (새 글자를 바로 잡도록)."""
-        kept = [p for p in self.patches if not _changed_cells(_crop(gray, p["rect"]), p["ref"])]
-        steady = [c for c in self.candidates if not _changed_cells(_crop(gray, c["rect"]), c["ref"])]
+        kept = [p for p in self.patches if not _moved(gray, p)]
+        steady = [c for c in self.candidates if not _moved(gray, c)]
         lost = len(kept) < len(self.patches) or len(steady) < len(self.candidates)
         self.patches = kept
         for c in steady:
@@ -357,7 +369,7 @@ class BurnIn:
             return
         blocks = [b for b in group_paragraphs([l for l in items if eligible(l)], items)
                   if not (b["keep"] or keep_original(b["text"]))]   # 줄마다 이름표면 합쳐도 그대로 (직함 + 회사명)
-        self.watch = [b["rect"] for b in blocks]
+        self.watch = [r for b in blocks for r in b["areas"]]
         for b in blocks:
             if any(_overlap(b["rect"], c["rect"]) > 0 for c in self.candidates):
                 continue                                # 이미 지켜보는 중
@@ -365,7 +377,7 @@ class BurnIn:
             if sum(_overlap(b["rect"], p["rect"]) for p in hits) >= 0.8 * _area(b["rect"]):
                 continue                                # 이미 덮여 있다 (인식 글자가 조금 달라도 같은 자리·같은 픽셀)
             # 덮개보다 넓게 잡힌 문단(놓쳤던 줄까지 읽힘)은 덮개를 넓혀 바꾼다: 좁아지는 쪽으로는 바꾸지 않는다
-            self.candidates.append(b | {"ref": _crop(gray, b["rect"]), "age": 0.0, "replaces": {p["id"] for p in hits}})
+            self.candidates.append(b | {"ref": _snap(gray, b["areas"]), "age": 0.0, "replaces": {p["id"] for p in hits}})
 
     def _adopt(self, ready: list[dict]) -> None:
         """후보 문단을 번역해 고정 덮개로 만든다 (넓어진 문단이면 겹치던 덮개를 대신한다)."""
@@ -374,7 +386,7 @@ class BurnIn:
             if not ko or ko == c["text"]:
                 continue
             self.patches = [p for p in self.patches if p["id"] not in c["replaces"]]
-            self.patches.append({"id": next(self.ids), "rect": c["rect"], "ref": c["ref"],
+            self.patches.append({"id": next(self.ids), "rect": c["rect"], "areas": c["areas"], "ref": c["ref"],
                                  "spec": {"slots": c["slots"], "fg": c["fg"], "dens": c["dens"], "ko": ko}})
 
     def _draw(self) -> Path:

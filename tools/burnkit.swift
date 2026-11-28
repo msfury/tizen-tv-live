@@ -5,6 +5,7 @@
 //        (단색 띠 위 그래픽 글자면 높고, 사진·장면 속 글자면 낮다)
 //        ink = 글자 픽셀이 실제로 닿는 범위 (인식 상자 밖으로 삐져나온 획·악센트까지, 테두리·다른 그래픽 앞에서 멈춤)
 //        cap = 대문자 높이 띠 (위 끝 ~ 기준선), dens = 그 띠 안 글자 픽셀 비율 (굵기·선명도: 흐려지는 중이면 0에 가깝다)
+//        lead = [글머리표 끝 x, 첫 글자 시작 x] (맨 앞이 글머리표처럼 보일 때만, 아니면 빈 배열)
 //   burnkit overlay <blocks.json> <out.png>
 //     → 1920×1080 투명 PNG. 모든 줄 자리(fill)를 배경색으로 지운 뒤, 번역문을 줄 자리 너비 비율대로 빠짐없이 나눠
 //        원문 대문자 높이·글자색·굵기로 그 띠 가운데에 그린다 (넘치면 옆으로 좁히고, 그래도 넘치면 줄임).
@@ -134,9 +135,17 @@ func analyze(_ path: String, _ langs: [String]) {
         let dense = cols.count * peak * 35 / (100 * max(1, boxCols.count))
         let y0 = grow(top - 1, -1, capH / 2, max(2, capH / 8), dense) { r in cols.map { px($0, r) } }
         let y1 = grow(base, 1, capH / 2, max(2, capH / 8), dense) { r in cols.map { px($0, r) } }
+        // 글머리표: 맨 앞 글자 덩어리가 작고(대문자 높이 이하) 그 뒤 빈칸이 넓으면(0.25 이상) 글머리표다.
+        // 글머리표가 글자와 다른 색이면 이미 x0 밖이라 판별되지 않는다 (x0이 곧 첫 글자 시작)
+        let inked = { (c: Int) in (top..<base).filter { kind(px(c, $0)) == 1 }.count >= 2 }   // 대문자 띠만, 잡음 한 점은 무시
+        var lead: [Int] = []
+        if let a = (x0...x1).first(where: inked), let b = (a...x1).first(where: { !inked($0) }),
+           let c = (b...x1).first(where: inked), b - a <= capH, (c - b) * 4 >= capH {
+            lead = [b, c]
+        }
         return ["text": text, "conf": conf, "x": x, "y": y, "w": w, "h": h,
                 "bg": [bg.x, bg.y, bg.z], "fg": [fg.x, fg.y, fg.z], "solid": solid,
-                "ink": [x0, y0, x1 + 1, y1 + 1], "cap": [top, base], "dens": dens]
+                "ink": [x0, y0, x1 + 1, y1 + 1], "cap": [top, base], "dens": dens, "lead": lead]
     }
     FileHandle.standardOutput.write(try! JSONSerialization.data(withJSONObject: items))
 }
