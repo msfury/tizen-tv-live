@@ -40,7 +40,7 @@ import wave
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from burnin import BURNKIT, BurnIn  # noqa: E402
+from burnin import BURNKIT, BurnIn, copy_source  # noqa: E402
 from captions import CaptionAssembler, parse_srt, parse_vtt  # noqa: E402
 from translator import BudgetExceeded, default_translator  # noqa: E402
 
@@ -316,6 +316,7 @@ class Pipeline:
         self.src_dir = self.dir / "src"               # 공식 스트림에서 받은 원본 구간
         self.burn = bool(BURN) and BURNKIT.exists()
         self.burned: list[tuple[str, float, float]] = []
+        self.burn_ended = 0                         # 번인이 끝난 원본 수 (번인·원본 복사·원본 없어 건너뜀)
         self.ffmpeg: subprocess.Popen | None = None
         self.running = False
         self.chunks: queue.Queue = queue.Queue()
@@ -342,7 +343,7 @@ class Pipeline:
         self.ffmpeg = subprocess.Popen(low_priority([
             "ffmpeg", "-nostdin", "-loglevel", "warning", "-i", source,
             "-map", f"0:{v}", "-map", f"0:{a}", "-c", "copy",
-            "-f", "hls", "-hls_time", str(HLS_TIME), "-hls_list_size", "0",
+            "-f", "hls", "-hls_time", str(HLS_TIME), "-hls_list_size", "0", "-hls_flags", "temp_file",
             "-hls_segment_filename", str(self.src_dir / "s%06d.ts"), str(self.src_dir / "full.m3u8"),
             "-map", f"0:{a}", "-ac", "1", "-ar", str(SAMPLE_RATE), "-f", "s16le", "pipe:1",
         ] + vtt_out), stdout=subprocess.PIPE, stderr=(self.dir / "ffmpeg.log").open("wb"))
@@ -421,8 +422,11 @@ class Pipeline:
 
     def _janitor(self):
         while self.running:
-            keep = {n for n, _, _ in self.src_segments()[-(WINDOW_SEGMENTS + HOLD_SEGMENTS + BURN_MAX_BACKLOG + 6):]}
-            for f in list(self.dir.glob("s*.ts")) + list(self.src_dir.glob("s*.ts")):
+            srcs = [n for n, _, _ in self.src_segments()]
+            # 목록이 비어 보이면(읽는 순간 다시 쓰는 중 등) 아무것도 지우지 않는다. 번인 전인 원본도 남긴다.
+            keep = set(srcs[-(WINDOW_SEGMENTS + HOLD_SEGMENTS + BURN_MAX_BACKLOG + 6):]
+                       + (srcs[self.burn_ended:] if self.burn else []))
+            for f in (list(self.dir.glob("s*.ts")) + list(self.src_dir.glob("s*.ts"))) if srcs else []:
                 if f.name not in keep:
                     f.unlink(missing_ok=True)
             time.sleep(10)
@@ -435,7 +439,9 @@ class Pipeline:
         done = 0
 
         def finished(seg, result):
-            self.burned.append(seg)
+            self.burn_ended += 1
+            if (self.dir / seg[0]).exists():               # 원본까지 없어 내보낼 것이 없으면 건너뛴다
+                self.burned.append(seg)
             for key in ("ms", "extract_ms", "ocr_ms", "overlay_ms", "encode_ms", "boxes"):
                 if key in result:
                     self._record(f"burn_{key}", result[key])
@@ -448,13 +454,21 @@ class Pipeline:
                 time.sleep(0.3)
                 continue
             seg = srcs[done]
-            if len(srcs) - len(self.burned) > BURN_MAX_BACKLOG + 1:     # 밀렸다: 원본 그대로 내보내 따라잡는다
-                burner.encoder.submit(lambda seg=seg: (shutil.copyfile(self.src_dir / seg[0], self.dir / seg[0]),
-                                                       finished(seg, {"copied": 1})))
+            done += 1
+            src, out = self.src_dir / seg[0], self.dir / seg[0]
+            if not src.exists():
+                log("burn skipped (no source):", seg[0])
+                self.burn_ended += 1
+                continue
+            if len(srcs) - self.burn_ended > BURN_MAX_BACKLOG + 1:     # 밀렸다: 원본 그대로 내보내 따라잡는다
+                burner.encoder.submit(lambda src=src, out=out, seg=seg: (copy_source(src, out),
+                                                                         finished(seg, {"copied": 1})))
                 self.stats["burn_copied"] += 1
             else:
-                burner.submit(self.src_dir / seg[0], self.dir / seg[0], lambda r, seg=seg: finished(seg, r))
-            done += 1
+                try:
+                    burner.submit(src, out, lambda r, seg=seg: finished(seg, r))
+                except Exception as e:  # noqa: BLE001 (한 구간이 실패해도 번인 전체가 멈추면 안 된다)
+                    log("burn error:", seg[0], e)
         burner.close()
 
     # 음성 → 묶음 (에너지 기반, 무음에서 자름)

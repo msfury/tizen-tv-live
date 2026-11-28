@@ -170,6 +170,14 @@ def _changed_cells(a: list[bytes], b: list[bytes]) -> bool:
     return False
 
 
+def copy_source(src: Path, out: Path) -> None:
+    """번인을 못 하면 원본 그대로 내보낸다 (원본도 이미 지워졌으면 내보낼 것이 없다: 호출 쪽이 건너뛴다)."""
+    try:
+        shutil.copyfile(src, out)
+    except OSError:
+        pass
+
+
 def _overlap(a, b) -> float:
     return max(0, min(a[2], b[2]) - max(a[0], b[0])) * max(0, min(a[3], b[3]) - max(a[1], b[1]))
 
@@ -244,7 +252,7 @@ class BurnIn:
         try:
             job = self._prepare(src)
         except (OSError, subprocess.SubprocessError, ValueError, KeyError) as e:
-            shutil.copyfile(src, out)
+            copy_source(src, out)
             done({"error": f"prepare: {e}"[:200], "ms": round((time.time() - t0) * 1000)})
             return
 
@@ -254,7 +262,7 @@ class BurnIn:
                 self._encode(src, out, job)
                 job["encode_ms"] = round((time.time() - t1) * 1000)
             except (OSError, subprocess.SubprocessError, ValueError, KeyError) as e:
-                shutil.copyfile(src, out)
+                copy_source(src, out)
                 job["error"] = f"encode: {e}"[:200]
             job["ms"] = round((time.time() - t0) * 1000)
             done(job)
