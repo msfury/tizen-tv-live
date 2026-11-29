@@ -8,6 +8,8 @@ TS 구간 하나마다:
   4. 고정 덮개: 읽은 뒤 1초 동안 자리 픽셀이 그대로인 문단(전환 중이 아님)만 맥 내장 번역으로 옮겨 덮개로 만들고,
      그 덮개는 자리 픽셀이 바뀌기 전까지 다시 읽거나 번역하지 않고 같은 그림 그대로 계속 쓴다.
      (글자 인식이 프레임마다 조금씩 흔들려도 화면은 흔들리지 않는다. 자리 글자가 바뀌면 즉시 뗀다.)
+     구간을 통째로 들고 있으니, 새 덮개는 같은 구간 안에서 자리 픽셀이 같았던 앞 프레임까지 거슬러 붙인다
+     (읽기·확인에 걸린 시간만큼 영어로 보이지 않고, 글자가 다 나타난 순간부터 한국어).
   5. 덮개 PNG(원문 자리를 배경색으로 지우고 같은 자리·색·대문자 높이로 한국어)를 원래 타임스탬프 그대로 합성해
      하드웨어 인코더(h264_videotoolbox)로 다시 인코딩한다
 원문을 지운 자리에는 반드시 번역문을 채운다 (번역하지 않는 문단은 지우지도 않는다).
@@ -272,10 +274,11 @@ class BurnIn:
         self.patches: list[dict] = []                   # 고정 덮개: {id, rect, ref(자리 픽셀), spec(그릴 문단)}
         self.candidates: list[dict] = []                # 읽었지만 아직 덮지 않은 문단 (STABLE_S 동안 그대로면 덮개로)
         self.ids = itertools.count()
-        self.drawn: tuple[tuple[int, ...], Path] | None = None
+        self.drawn: dict[tuple[int, ...], Path] = {}    # 덮개 구성 → 그린 그림 (직전 구간 것까지만)
         self.prev_small: bytes | None = None            # 직전 프레임 (움직임 칸 비교용)
         self.activity = [0.0] * ((GRAY[0] // MOTION_STEP) * -(-GRAY[1] // MOTION_STEP))   # 칸마다 최근 움직임
         self.n = 0
+        self.last_png: Path | None = None               # 마지막 프레임 그림 (다음 구간에서도 다시 쓸 수 있게 남긴다)
         self.pool = ThreadPoolExecutor(max_workers=3)       # 프레임 글자 읽기
         self.encoder = ThreadPoolExecutor(max_workers=1)    # 합성·인코딩 (구간 순서 유지, 다음 구간 준비와 겹침)
 
@@ -333,11 +336,18 @@ class BurnIn:
         self.last_gray = ref
         t2 = time.time()
 
-        concat, boxes = [], 0
+        shown = []                                      # 프레임마다 붙일 덮개
         for i, g in enumerate(grays):
-            self._track(g, analyzed.get(i), lambda i=i: self._analyze(frames[i]))
-            concat += [f"file '{self._draw()}'", f"duration {STEP_S}"]
-            boxes = max(boxes, len(self.patches))
+            fresh = self._track(g, analyzed.get(i), lambda i=i: self._analyze(frames[i]))
+            shown.append(list(self.patches))
+            for p in fresh:                             # 자리 픽셀이 같았던 앞 프레임까지 거슬러 붙인다
+                for j in range(i - 1, -1, -1):
+                    if _moved(grays[j], p):
+                        break
+                    shown[j] = [q for q in shown[j] if not _overlap(q["rect"], p["rect"])] + [p]
+        self.drawn = {k: v for k, v in self.drawn.items() if v == self.last_png}
+        concat = [line for ps in shown for line in (f"file '{self._draw(ps)}'", f"duration {STEP_S}")]
+        boxes = max(map(len, shown), default=0)
         listing = self.work / f"{src.stem}.txt"
         listing.write_text("ffconcat version 1.0\n" + "\n".join(concat) + "\n")
         t3 = time.time()
@@ -371,8 +381,8 @@ class BurnIn:
     def _analyze(self, frame: Path) -> list[dict]:
         return json.loads(self._run([str(BURNKIT), "analyze", str(frame), self.langs], text=True).stdout)
 
-    def _track(self, gray: bytes, items: list[dict] | None, read) -> None:
-        """고정 덮개 갱신 (프레임마다).
+    def _track(self, gray: bytes, items: list[dict] | None, read) -> list[dict]:
+        """고정 덮개 갱신 (프레임마다). 이번에 새로 붙은 덮개를 돌려준다.
         - 자리 픽셀이 바뀐 덮개는 바로 뗀다
         - STABLE_S 동안 그대로인 후보는 번역해 덮개로 만든다 (나타나는 중·초 단위로 바뀌는 글자는 덮지 않는다)
         - 글자를 읽은 프레임이면 아직 덮개·후보가 없는 문단을 새 후보로 둔다.
@@ -386,11 +396,11 @@ class BurnIn:
         for c in steady:
             c["age"] += STEP_S
         self.candidates = [c for c in steady if c["age"] < STABLE_S]
-        self._adopt([c for c in steady if c["age"] >= STABLE_S])
+        fresh = self._adopt([c for c in steady if c["age"] >= STABLE_S])
         if items is None and lost:
             items = read()
         if items is None:
-            return
+            return fresh
         blocks = [b for b in group_paragraphs([l for l in items if eligible(l)], items)
                   if not (b["keep"] or keep_original(b["text"]) or self._on_video(b["areas"]))]
         self.watch = [r for b in blocks for r in b["areas"]]
@@ -402,6 +412,7 @@ class BurnIn:
                 continue                                # 이미 덮여 있다 (인식 글자가 조금 달라도 같은 자리·같은 픽셀)
             # 덮개보다 넓게 잡힌 문단(놓쳤던 줄까지 읽힘)은 덮개를 넓혀 바꾼다: 좁아지는 쪽으로는 바꾸지 않는다
             self.candidates.append(b | {"ref": _snap(gray, b["areas"]), "age": 0.0, "replaces": {p["id"] for p in hits}})
+        return fresh
 
     def _update_motion(self, gray: bytes) -> None:
         gw, gh = GRAY
@@ -420,27 +431,27 @@ class BurnIn:
                  for r in range(int(y0 * k), int(y1 * k) + 1) for c in range(int(x0 * k), int(x1 * k) + 1)}
         return sum(self.activity[i] >= MOTION_BUSY for i in cells) >= MOTION_SHARE * len(cells)
 
-    def _adopt(self, ready: list[dict]) -> None:
-        """후보 문단을 번역해 고정 덮개로 만든다 (넓어진 문단이면 겹치던 덮개를 대신한다)."""
+    def _adopt(self, ready: list[dict]) -> list[dict]:
+        """후보 문단을 번역해 고정 덮개로 만든다 (넓어진 문단이면 겹치던 덮개를 대신한다). 새 덮개 목록."""
         kos = self.translator.translate([c["text"] for c in ready], source=self.lang) if ready else []
-        for c, ko in zip(ready, kos):
-            if not ko or ko == c["text"]:
-                continue
-            self.patches = [p for p in self.patches if p["id"] not in c["replaces"]]
-            self.patches.append({"id": next(self.ids), "rect": c["rect"], "areas": c["areas"], "ref": c["ref"],
-                                 "spec": {"slots": c["slots"], "fg": c["fg"], "dens": c["dens"], "ko": ko}})
+        fresh = [{"id": next(self.ids), "rect": c["rect"], "areas": c["areas"], "ref": c["ref"],
+                  "spec": {"slots": c["slots"], "fg": c["fg"], "dens": c["dens"], "ko": ko}}
+                 for c, ko in zip(ready, kos) if ko and ko != c["text"]]
+        gone = {i for c, ko in zip(ready, kos) if ko and ko != c["text"] for i in c["replaces"]}
+        self.patches = [p for p in self.patches if p["id"] not in gone] + fresh
+        return fresh
 
-    def _draw(self) -> Path:
-        """지금 덮개들을 한 장으로. 덮개 구성이 같으면 직전 그림을 그대로 쓴다."""
-        key = tuple(p["id"] for p in self.patches)
-        if self.drawn and self.drawn[0] == key:
-            return self.drawn[1]
-        self.n += 1
-        js, png = self.work / f"ov_{self.n % 64:02d}.json", self.work / f"ov_{self.n % 64:02d}.png"
-        js.write_text(json.dumps([p["spec"] for p in self.patches], ensure_ascii=False))
-        self._run([str(BURNKIT), "overlay", str(js), str(png)])
-        self.drawn = (key, png)
-        return png
+    def _draw(self, patches: list[dict]) -> Path:
+        """덮개들을 한 장으로. 같은 구성은 이미 그린 그림을 그대로 쓴다."""
+        key = tuple(sorted(p["id"] for p in patches))
+        if key not in self.drawn:
+            self.n += 1
+            js, png = self.work / f"ov_{self.n % 64:02d}.json", self.work / f"ov_{self.n % 64:02d}.png"
+            js.write_text(json.dumps([p["spec"] for p in patches], ensure_ascii=False))
+            self._run([str(BURNKIT), "overlay", str(js), str(png)])
+            self.drawn[key] = png
+        self.last_png = self.drawn[key]
+        return self.last_png
 
     def close(self) -> None:
         self.pool.shutdown(wait=False)

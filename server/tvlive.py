@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import array
+import contextlib
 import http.server
 import io
 import ipaddress
@@ -81,6 +82,8 @@ HLS_TIME = 4
 HOLD_SEGMENTS = 2         # 가장 최근 세그먼트는 TV에 늦게 공개 → 자막 만들 시간 확보
 READY_SEGMENTS = 4        # 이만큼 쌓이면 TV에 재생 시작을 알린다 (TV는 처음 구간부터 → 약 16초 늦게 재생)
 WINDOW_SEGMENTS = 6
+FEED_LIVE_START = 3      # 변형 재생목록을 직접 따라갈 때 처음에는 끝에서 이만큼 앞 조각부터
+FEED_GIVE_UP_S = 30      # 재생목록을 이만큼 못 받으면 입력을 닫는다
 SAMPLE_RATE = 16000
 
 CHANNELS = {
@@ -312,6 +315,20 @@ def forget_probe(ch_id: str):
     _PROBED.pop(ch_id, None)
 
 
+def pick_tracks(url: str, v: str, a: str) -> bytes:
+    """HLS 조각 하나를 받아 고른 영상·음성만 원래 타임스탬프 그대로 다시 묶은 TS. 못 받으면 빈 바이트 (건너뜀).
+    음성이 없는 조각(광고 대기 화면 등)은 영상만."""
+    try:
+        with urllib.request.urlopen(url, timeout=15) as r:
+            data = r.read()
+        return subprocess.run(low_priority([
+            "ffmpeg", "-nostdin", "-loglevel", "error", "-f", "mpegts", "-i", "pipe:0",
+            "-map", f"0:{v}", "-map", f"0:{a}?", "-c", "copy", "-copyts", "-muxdelay", "0", "-muxpreload", "0",
+            "-f", "mpegts", "pipe:1"]), input=data, capture_output=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        return b""
+
+
 class Pipeline:
     def __init__(self, ch_id: str, whisper: Whisper, translator):
         self.ch_id = ch_id
@@ -346,20 +363,57 @@ class Pipeline:
             + ("" if source == self.ch["url"] else " (variant playlist)"))
         vtt_out = (["-map", f"0:{sub}", "-flush_packets", "1", "-f", "webvtt", str(self.dir / "subs.vtt")]
                    if self.captions == "vtt" else [])
+        # 변형 재생목록은 조각마다 트랙을 골라 흘려 넣는다 (_feed). master(NHK: 음성이 별도 재생목록)는 ffmpeg가 직접 읽는다.
+        feed = source != self.ch["url"]
+        iv, ia = ("v:0", "a:0") if feed else (v, a)       # ffmpeg 입력에서의 트랙
         self.ffmpeg = subprocess.Popen(low_priority([
-            "ffmpeg", "-nostdin", "-loglevel", "warning", "-i", source,
-            "-map", f"0:{v}", "-map", f"0:{a}", "-c", "copy",
+            "ffmpeg", "-nostdin", "-loglevel", "warning", *(["-f", "mpegts", "-i", "pipe:0"] if feed else ["-i", source]),
+            "-map", f"0:{iv}", "-map", f"0:{ia}", "-c", "copy",
             "-f", "hls", "-hls_time", str(HLS_TIME), "-hls_list_size", "0", "-hls_flags", "temp_file",
             "-hls_segment_filename", str(self.src_dir / "s%06d.ts"), str(self.src_dir / "full.m3u8"),
-            "-map", f"0:{a}", "-ac", "1", "-ar", str(SAMPLE_RATE), "-f", "s16le", "pipe:1",
-        ] + vtt_out), stdout=subprocess.PIPE, stderr=(self.dir / "ffmpeg.log").open("wb"))
+            "-map", f"0:{ia}", "-ac", "1", "-ar", str(SAMPLE_RATE), "-f", "s16le", "pipe:1",
+        ] + vtt_out), stdin=subprocess.PIPE if feed else None, stdout=subprocess.PIPE,
+            stderr=(self.dir / "ffmpeg.log").open("wb"))
         self.running = True
         self.started = time.time()
         workers = [self._read_audio, self._janitor] + ([self._burn_worker] if self.burn else [])
+        if feed:
+            workers.append(lambda: self._feed(source, v, a))
         if ASR:
             workers += [self._asr_worker] + ([self._caption_worker] if self.captions else [])
         for target in workers:
             threading.Thread(target=target, daemon=True).start()
+
+    def _feed(self, url: str, v: str, a: str):
+        """변형 재생목록을 직접 따라가며 조각마다 고른 영상·음성만 다시 묶어(-c copy) ffmpeg에 한 줄기로 넣는다.
+        구글 광고 삽입(블룸버그)은 광고 경계마다 트랙 식별자·순서가 바뀐다. ffmpeg가 HLS를 직접 읽으면
+        시작할 때 고른 트랙에 묶여 광고 뒤로 소리를 잃는다. 조각은 저마다 트랙 정보를 담고 있으니 조각마다 고른다.
+        재생목록을 FEED_GIVE_UP_S 동안 못 받으면 입력을 닫는다 (ffmpeg가 끝나고 감시 스레드가 정리한다)."""
+        sink, next_seq, ok_at = self.ffmpeg.stdin, None, time.time()
+        try:
+            while self.running and time.time() - ok_at < FEED_GIVE_UP_S:
+                try:
+                    with urllib.request.urlopen(url, timeout=10) as r:
+                        text = r.read().decode("utf-8", "replace")
+                except OSError:
+                    time.sleep(1)
+                    continue
+                ok_at = time.time()
+                first = int((re.search(r"#EXT-X-MEDIA-SEQUENCE:(\d+)", text) or [0, 0])[1])
+                uris = re.findall(r"^[^#\s]\S*", text, re.M)
+                if next_seq is None:                    # 처음에는 끝에서 FEED_LIVE_START 조각 앞부터 (ffmpeg와 같다)
+                    next_seq = first + max(0, len(uris) - FEED_LIVE_START)
+                for seq, uri in enumerate(uris, first):
+                    if seq >= next_seq and self.running:
+                        next_seq = seq + 1
+                        sink.write(pick_tracks(urllib.parse.urljoin(url, uri), v, a))
+                        sink.flush()
+                time.sleep(1)
+        except (OSError, ValueError):                   # ffmpeg가 먼저 끝났다 (입력 끊김)
+            pass
+        finally:
+            with contextlib.suppress(OSError, ValueError):
+                sink.close()
 
     def using_captions(self) -> bool:
         """방송 자막이 흐르는 중인가. 시작 직후에는 첫 자막을 CC_STARTUP_S까지 기다린다."""
@@ -685,9 +739,12 @@ class Manager:
                 elif self.active and not self.active.alive():
                     forget_probe(self.active.ch_id)
                     self._stop_locked("ffmpeg exited", whisper_too=False)
+                # 음성 인식기만 내린다 (다시 필요하면 저절로 뜬다). 중계까지 끄면 방송 자막 채널이나
+                # 소리가 잠시 끊긴 채널이 TV에서 멈춘다.
                 if (self.whisper.proc and not self.whisper.lock.locked()
                         and time.time() - self.whisper.last_used > WHISPER_IDLE_S):
-                    self._stop_locked("whisper idle", whisper_too=True)
+                    log("stop: whisper idle")
+                    self.whisper.stop()
 
     def status(self) -> dict:
         p = self.active
