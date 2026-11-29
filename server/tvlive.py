@@ -253,8 +253,14 @@ def _probe_programs(url: str) -> list[list[dict]]:
     return [p.get("streams", []) for p in data.get("programs", [])] or ([data["streams"]] if data.get("streams") else [])
 
 
-def _best_streams(programs: list[list[dict]], lang: str) -> tuple[int, int, int | None] | None:
-    """가장 높은 화질의 영상, 같은 묶음에서 해당 언어(없으면 첫) 음성, 자막(WebVTT) 스트림 번호."""
+def _best_streams(programs: list[list[dict]], lang: str) -> tuple[str, str, str | None] | None:
+    """가장 높은 화질의 영상, 같은 묶음에서 해당 언어(없으면 첫) 음성, 자막(WebVTT) 스트림.
+    번호는 ffmpeg의 종류 안 순번("v:0", "a:1")으로 돌려준다 — 블룸버그처럼 서명 주소를 새로 받을 때마다
+    영상·음성 번호 순서가 뒤바뀌어도, 기억해 둔 지정이 그대로 맞는다."""
+    rank, count = {}, {}
+    for i, kind in sorted({s["index"]: s["codec_type"] for p in programs for s in p}.items()):
+        rank[i] = f"{kind[0]}:{count.setdefault(kind, 0)}"
+        count[kind] += 1
     best = None
     for streams in programs:
         kinds = {k: [s for s in streams if s["codec_type"] == k] for k in ("video", "audio", "subtitle")}
@@ -265,7 +271,7 @@ def _best_streams(programs: list[list[dict]], lang: str) -> tuple[int, int, int 
         sub = kinds["subtitle"][0]["index"] if kinds["subtitle"] else -1
         cand = (kinds["video"][0].get("height") or 0, kinds["video"][0]["index"], audio["index"], sub)
         best = max(best or cand, cand)
-    return best and (best[1], best[2], None if best[3] < 0 else best[3])
+    return best and (rank[best[1]], rank[best[2]], rank.get(best[3]))
 
 
 def _pick_variant(url: str) -> str | None:
@@ -280,10 +286,10 @@ def _pick_variant(url: str) -> str | None:
     return max(variants)[2] if variants else None
 
 
-_PROBED: dict[str, tuple[bool, int, int, int | None]] = {}   # ch_id → (변형 재생목록?, 영상, 음성, 자막)
+_PROBED: dict[str, tuple[bool, str, str, str | None]] = {}   # ch_id → (변형 재생목록?, 영상, 음성, 자막)
 
 
-def probe_input(ch_id: str, url: str, lang: str) -> tuple[str, int, int, int | None]:
+def probe_input(ch_id: str, url: str, lang: str) -> tuple[str, str, str, str | None]:
     """(ffmpeg 입력 주소, 영상, 음성, 자막 스트림 번호).
     음성이 함께 든 변형 재생목록을 먼저 쓴다 (master를 넘기면 ffmpeg가 안 쓰는 화질까지 받는다).
     NHK처럼 음성이 별도 재생목록이면 master로 묶음을 고른다.
@@ -336,7 +342,7 @@ class Pipeline:
         source, v, a, sub = probe_input(self.ch_id, self.ch["url"], self.ch["lang"])
         wanted = self.ch["captions"] if USE_CAPTIONS else None
         self.captions = wanted if (wanted != "vtt" or sub is not None) else None
-        log(f"{self.ch_id}: video #{v}, audio #{a}, captions={self.captions}"
+        log(f"{self.ch_id}: video {v}, audio {a}, captions={self.captions}"
             + ("" if source == self.ch["url"] else " (variant playlist)"))
         vtt_out = (["-map", f"0:{sub}", "-flush_packets", "1", "-f", "webvtt", str(self.dir / "subs.vtt")]
                    if self.captions == "vtt" else [])
